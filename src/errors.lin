@@ -1,0 +1,87 @@
+//! Structured error model shared by every `resilience` primitive.
+//!
+//! All fallible APIs return `ResilienceError` instead of a bare `String`.
+//! `ToString()` is always prefixed with `"resilience: "` so failures can be
+//! classified by `kind` without parsing message text.
+
+/// Classification of failures returned by `resilience` APIs.
+pub enum ResilienceErrorKind {
+	/// A configuration value or per-call argument is out of range (for example
+	/// `maxAttempts < 1`, `burst < 1`, `ratePerSec <= 0`, or `cost <= 0`).
+	InvalidConfig
+	/// A request exceeds a configured hard budget (for example `cost > burst`).
+	LimitExceeded
+	/// A guarded dependency is currently open; callers may fast-fail.
+	CircuitOpen
+	/// The bulkhead has no free permits.
+	BulkheadFull
+	/// An operation exceeded an explicit waiting budget.
+	Timeout
+}
+
+def ResilienceErrorKind: ToString {
+	/// Returns the canonical kind name.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "InvalidConfig"
+			.LimitExceeded => "LimitExceeded"
+			.CircuitOpen => "CircuitOpen"
+			.BulkheadFull => "BulkheadFull"
+			.Timeout => "Timeout"
+		}
+	}
+}
+
+/// Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+pub struct ResilienceError {
+	pub kind: ResilienceErrorKind
+	pub message: String
+}
+
+def ResilienceError {
+	/// Creates an error with an explicit `kind` and `message`.
+	@NoGC
+	pub fun New(kind: ResilienceErrorKind, message: String) -> ResilienceError {
+		ResilienceError{ kind: kind; message: message }
+	}
+
+	/// Creates a `.InvalidConfig` error.
+	pub fun InvalidConfig(message: String) -> ResilienceError {
+		ResilienceError{ kind: .InvalidConfig; message: message }
+	}
+
+	/// Creates a `.LimitExceeded` error.
+	pub fun LimitExceeded(message: String) -> ResilienceError {
+		ResilienceError{ kind: .LimitExceeded; message: message }
+	}
+
+	/// Creates a `.CircuitOpen` error.
+	pub fun CircuitOpen(message: String) -> ResilienceError {
+		ResilienceError{ kind: .CircuitOpen; message: message }
+	}
+
+	/// Creates a `.BulkheadFull` error.
+	pub fun BulkheadFull(message: String) -> ResilienceError {
+		ResilienceError{ kind: .BulkheadFull; message: message }
+	}
+
+	/// Creates a `.Timeout` error.
+	pub fun Timeout(message: String) -> ResilienceError {
+		ResilienceError{ kind: .Timeout; message: message }
+	}
+
+	/// Returns the structured error kind.
+	@NoGC
+	pub fun Kind(self) -> ResilienceErrorKind {
+		self.kind
+	}
+}
+
+def ResilienceError: ToString {
+	/// Formats as `"resilience: <Kind>: <message>"`, omitting the trailing message when empty.
+	pub fun ToString(self) -> String {
+		let head = "resilience: " + self.kind.ToString()
+		if self.message.Len() == 0 { return head }
+		head + ": " + self.message
+	}
+}

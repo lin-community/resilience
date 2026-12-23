@@ -1,0 +1,389 @@
+//! Three-state circuit breaker (`Closed` / `Open` / `HalfOpen`).
+//!
+//! The deterministic state machine lives in `CircuitBreakerCore` (`*At(nowMs)` APIs,
+//! sans IO and sans clocks). `CircuitBreaker` wraps a core behind a `Channel[Bool]`
+//! mutex so one instance can be shared safely across coroutines, and offers:
+//! - deterministic `*At(nowMs)` entry points;
+//! - default no-arg entry points using the monotonic clock
+//!   `time.NowNanos() / 1_000_000` (never `SystemTime`);
+//! - explicit `time.Instant` convenience variants relative to the creation instant.
+
+import std.time
+
+/// Effective breaker state.
+pub enum BreakerState {
+	/// Normal traffic flows; consecutive failures are counted.
+	Closed
+	/// Traffic is rejected until `openDurationMs` has elapsed.
+	Open
+	/// A bounded probe phase admits up to `halfOpenMaxProbes` in-flight calls.
+	HalfOpen
+}
+
+def BreakerState: ToString {
+	/// Returns `"Closed"` / `"Open"` / `"HalfOpen"`.
+	pub fun ToString(self) -> String {
+		match self {
+			.Closed => "Closed"
+			.Open => "Open"
+			.HalfOpen => "HalfOpen"
+		}
+	}
+}
+
+/// Circuit breaker configuration with defaults for forward-compatible literals.
+pub struct BreakerOptions {
+	/// Consecutive failures in `Closed` that trip the breaker to `Open` (default `5`, must be `>= 1`).
+	pub failureThreshold: I64 = 5
+	/// How long the breaker stays `Open` before admitting a `HalfOpen` probe (default `30000` ms, must be `>= 1`).
+	pub openDurationMs: I64 = 30000
+	/// Maximum concurrent probes admitted while `HalfOpen` (default `2`, must be `>= 1`).
+	pub halfOpenMaxProbes: I64 = 2
+	/// Consecutive successes required in `HalfOpen` to close the breaker (default `2`, must be `>= 1`).
+	pub successThreshold: I64 = 2
+}
+
+def BreakerOptions {
+	/// Returns the default breaker options (`5` failures, `30 s` open, `2` probes, `2` successes).
+	pub fun Default() -> BreakerOptions {
+		BreakerOptions{}
+	}
+
+	/// Validates every breaker threshold, returning `.InvalidConfig` when out of range.
+	pub fun Validate(self) -> Unit ! ResilienceError {
+		if self.failureThreshold < 1 {
+			return .Err(ResilienceError.InvalidConfig("failureThreshold must be >= 1"))
+		}
+		if self.openDurationMs < 1 {
+			return .Err(ResilienceError.InvalidConfig("openDurationMs must be >= 1"))
+		}
+		if self.halfOpenMaxProbes < 1 {
+			return .Err(ResilienceError.InvalidConfig("halfOpenMaxProbes must be >= 1"))
+		}
+		if self.successThreshold < 1 {
+			return .Err(ResilienceError.InvalidConfig("successThreshold must be >= 1"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Deterministic single-threaded breaker state machine driven by explicit `nowMs`.
+///
+/// Methods are pure with respect to the injected timestamp: no wall clock, no
+/// sleep, and all deadline checks are overflow-safe. Clock rollback is treated
+/// as zero elapsed time, so an `Open` breaker never expires early.
+pub struct CircuitBreakerCore {
+	cfg: BreakerOptions
+	state: BreakerState
+	consecutiveFailures: I64
+	openedAtMs: I64
+	halfOpenInFlight: I64
+	halfOpenSuccesses: I64
+}
+
+fun NewCircuitBreakerCoreRaw(cfg: BreakerOptions) -> CircuitBreakerCore {
+	CircuitBreakerCore{
+		cfg: cfg
+		state: .Closed
+		consecutiveFailures: 0
+		openedAtMs: 0
+		halfOpenInFlight: 0
+		halfOpenSuccesses: 0
+	}
+}
+
+def CircuitBreakerCore {
+	/// Validates `opts` and returns a fresh `Closed` breaker core.
+	pub fun New(opts: BreakerOptions) -> CircuitBreakerCore ! ResilienceError {
+		try opts.Validate()
+		.Ok(NewCircuitBreakerCoreRaw(opts))
+	}
+
+	/// Effective state at `nowMs`; lazily advances `Open` to `HalfOpen` once `openDurationMs` elapsed.
+	pub fun StateAt(var self, nowMs: I64) -> BreakerState {
+		self.AdvanceClock(nowMs)
+		self.state
+	}
+
+	/// Returns true when a call may proceed at `nowMs`.
+	///
+	/// `Closed` always allows. `Open` allows only after `openDurationMs` elapsed, which
+	/// transitions to `HalfOpen` and consumes one probe slot. `HalfOpen` allows while
+	/// in-flight probes are below `halfOpenMaxProbes`.
+	pub fun AllowAt(var self, nowMs: I64) -> Bool {
+		self.AdvanceClock(nowMs)
+		if self.state == .Closed { return true }
+		if self.state == .Open { return false }
+		if self.halfOpenInFlight < self.cfg.halfOpenMaxProbes {
+			self.halfOpenInFlight += 1
+			return true
+		}
+		false
+	}
+
+	/// Records a successful call outcome at `nowMs`.
+	///
+	/// In `Closed` this resets consecutive failures. In `HalfOpen` it releases one
+	/// probe slot and closes the breaker once `successThreshold` successes are reached.
+	/// Outcomes recorded while `Open` are ignored.
+	pub fun RecordSuccessAt(var self, nowMs: I64) -> Unit {
+		if self.state == .Closed {
+			self.consecutiveFailures = 0
+			return
+		}
+		if self.state == .HalfOpen {
+			if self.halfOpenInFlight > 0 {
+				self.halfOpenInFlight -= 1
+			}
+			self.halfOpenSuccesses += 1
+			if self.halfOpenSuccesses >= self.cfg.successThreshold {
+				self.state = .Closed
+				self.consecutiveFailures = 0
+				self.halfOpenInFlight = 0
+				self.halfOpenSuccesses = 0
+			}
+		}
+	}
+
+	/// Records a failed call outcome at `nowMs`.
+	///
+	/// In `Closed` it trips to `Open` at `failureThreshold`. In `HalfOpen` any failure
+	/// immediately re-opens the breaker with `openedAtMs = nowMs`. Outcomes while `Open`
+	/// are ignored.
+	pub fun RecordFailureAt(var self, nowMs: I64) -> Unit {
+		if self.state == .Open { return }
+		if self.state == .HalfOpen {
+			self.TripOpen(nowMs)
+			self.consecutiveFailures = self.cfg.failureThreshold
+			return
+		}
+		if self.consecutiveFailures < self.cfg.failureThreshold {
+			self.consecutiveFailures += 1
+		}
+		if self.consecutiveFailures >= self.cfg.failureThreshold {
+			self.TripOpen(nowMs)
+		}
+	}
+
+	/// Returns consecutive failures observed in `Closed`.
+	pub fun ConsecutiveFailures(self) -> I64 {
+		self.consecutiveFailures
+	}
+
+	/// Returns currently in-flight probe permits in `HalfOpen` (always `0` outside `HalfOpen`).
+	pub fun HalfOpenInFlight(self) -> I64 {
+		self.halfOpenInFlight
+	}
+
+	/// Returns accumulated consecutive successes in the current `HalfOpen` phase.
+	pub fun HalfOpenSuccesses(self) -> I64 {
+		self.halfOpenSuccesses
+	}
+
+	/// Returns the immutable options this core was built with.
+	pub fun Options(self) -> BreakerOptions {
+		self.cfg
+	}
+
+	/// Resets the breaker to a fresh `Closed` state.
+	pub fun Reset(var self) {
+		self.state = .Closed
+		self.consecutiveFailures = 0
+		self.openedAtMs = 0
+		self.halfOpenInFlight = 0
+		self.halfOpenSuccesses = 0
+	}
+
+	fun TripOpen(var self, nowMs: I64) {
+		self.state = .Open
+		self.openedAtMs = nowMs
+		self.halfOpenInFlight = 0
+		self.halfOpenSuccesses = 0
+	}
+
+	fun AdvanceClock(var self, nowMs: I64) {
+		if self.state != .Open { return }
+		if ElapsedMsSince(nowMs, self.openedAtMs) >= self.cfg.openDurationMs {
+			self.state = .HalfOpen
+			self.halfOpenInFlight = 0
+			self.halfOpenSuccesses = 0
+		}
+	}
+}
+
+struct CircuitBreakerState {
+	lock: Channel[Bool]
+	core: CircuitBreakerCore
+	origin: time.Instant
+}
+
+/// Concurrency-safe circuit breaker backed by a `Channel[Bool]` mutex.
+///
+/// Copyable handle (shares the locked state). `*At(nowMs)` methods are fully
+/// deterministic; the no-arg convenience methods read the monotonic clock as
+/// `time.NowNanos() / 1_000_000`; explicit `*AtInstant` methods are relative to
+/// the `Instant` captured when the breaker was created.
+pub struct CircuitBreaker {
+	state: ^CircuitBreakerState
+}
+
+/// Monotonic millisecond clock used by default no-arg entry points.
+@NoGC
+pub fun MonotonicNowMs() -> I64 {
+	time.NowNanos() / 1000000
+}
+
+fun LockBreaker(st: ^CircuitBreakerState) {
+	let sem = (*st).lock
+	_ = <-sem
+}
+
+fun UnlockBreaker(st: ^CircuitBreakerState) {
+	let sem = (*st).lock
+	_ = sem.TrySend(true)
+}
+
+fun NewBreakerState(core: CircuitBreakerCore, origin: time.Instant) -> ^CircuitBreakerState {
+	let sem = Channel[Bool].New(1)
+	_ = sem.TrySend(true)
+	box CircuitBreakerState{ lock: sem; core: core; origin: origin }
+}
+
+fun InstantToMs(st: ^CircuitBreakerState, instant: time.Instant) -> I64 {
+	let ms = instant.DurationSince((*st).origin).AsMillis()
+	if ms < 0 {
+		0
+	} else {
+		ms
+	}
+}
+
+def CircuitBreaker {
+	/// Validates `opts` and builds a fresh concurrency-safe breaker.
+	pub fun New(opts: BreakerOptions) -> CircuitBreaker ! ResilienceError {
+		let core = try CircuitBreakerCore.New(opts)
+		let state = NewBreakerState(core, time.Instant.Now())
+		.Ok(CircuitBreaker{ state: state })
+	}
+
+	/// Builds a breaker with default options (`5` failures / `30 s` open / `2` probes / `2` successes).
+	pub fun Default() -> CircuitBreaker {
+		let core = NewCircuitBreakerCoreRaw(BreakerOptions{})
+		let state = NewBreakerState(core, time.Instant.Now())
+		CircuitBreaker{ state: state }
+	}
+
+	/// Effective state at deterministic `nowMs`.
+	pub fun StateAt(self, nowMs: I64) -> BreakerState {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		(*state).core.StateAt(nowMs)
+	}
+
+	/// Determines whether a call may proceed at deterministic `nowMs`.
+	pub fun AllowAt(self, nowMs: I64) -> Bool {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		(*state).core.AllowAt(nowMs)
+	}
+
+	/// Records a success at deterministic `nowMs`.
+	pub fun RecordSuccessAt(self, nowMs: I64) {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		(*state).core.RecordSuccessAt(nowMs)
+	}
+
+	/// Records a failure at deterministic `nowMs`.
+	pub fun RecordFailureAt(self, nowMs: I64) {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		(*state).core.RecordFailureAt(nowMs)
+	}
+
+	/// Effective state at a `time.Instant` relative to the breaker's creation instant.
+	pub fun StateAtInstant(self, instant: time.Instant) -> BreakerState {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		let ms = InstantToMs(state, instant)
+		(*state).core.StateAt(ms)
+	}
+
+	/// Determines whether a call may proceed at a `time.Instant`.
+	pub fun AllowAtInstant(self, instant: time.Instant) -> Bool {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		let ms = InstantToMs(state, instant)
+		(*state).core.AllowAt(ms)
+	}
+
+	/// Records a success at a `time.Instant`.
+	pub fun RecordSuccessAtInstant(self, instant: time.Instant) {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		let ms = InstantToMs(state, instant)
+		(*state).core.RecordSuccessAt(ms)
+	}
+
+	/// Records a failure at a `time.Instant`.
+	pub fun RecordFailureAtInstant(self, instant: time.Instant) {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		let ms = InstantToMs(state, instant)
+		(*state).core.RecordFailureAt(ms)
+	}
+
+	/// Records a success at the current monotonic clock (`time.NowNanos() / 1_000_000`).
+	pub fun RecordSuccess(self) {
+		self.RecordSuccessAt(MonotonicNowMs())
+	}
+
+	/// Records a failure at the current monotonic clock.
+	pub fun RecordFailure(self) {
+		self.RecordFailureAt(MonotonicNowMs())
+	}
+
+	/// Determines whether a call may proceed at the current monotonic clock.
+	pub fun Allow(self) -> Bool {
+		self.AllowAt(MonotonicNowMs())
+	}
+
+	/// Effective state at the current monotonic clock.
+	pub fun State(self) -> BreakerState {
+		self.StateAt(MonotonicNowMs())
+	}
+
+	/// Resets the breaker to `Closed` and clears all counters.
+	pub fun Reset(self) {
+		let state = self.state
+		LockBreaker(state)
+		defer {
+			UnlockBreaker(state)
+		}
+		(*state).core.Reset()
+	}
+}

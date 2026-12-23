@@ -1,0 +1,141 @@
+//! Deterministic token-bucket rate limiter with explicit `nowMs` injection.
+//!
+//! Public contract: `TokenBucket.New(ratePerSec: F64, burst: F64)`,
+//! `AllowAt(cost: F64, nowMs: I64) -> Bool ! ResilienceError`,
+//! `WaitMsAt(cost: F64, nowMs: I64) -> I64 ! ResilienceError`.
+//!
+//! Tokens are stored as `F64`, capped at `burst`. Refill uses elapsed monotonic
+//! milliseconds times `ratePerSec / 1000`; a backward clock is clamped to zero
+//! elapsed time and never rewinds `lastMs` (no panic, no over-issue).
+
+/// Single-key token bucket driven by explicit `nowMs`.
+pub struct TokenBucket {
+	ratePerSec: F64
+	burst: F64
+	tokens: F64
+	lastMs: I64
+	seeded: Bool
+}
+
+/// Internal unchecked constructor used after config validation has passed.
+fun NewTokenBucketRaw(ratePerSec: F64, burst: F64) -> TokenBucket {
+	TokenBucket{
+		ratePerSec: ratePerSec
+		burst: burst
+		tokens: burst
+		lastMs: 0
+		seeded: false
+	}
+}
+
+def TokenBucket {
+	/// Validates `ratePerSec > 0` (finite) and `burst >= 1` (finite), returning a fresh full bucket.
+	pub fun New(ratePerSec: F64, burst: F64) -> TokenBucket ! ResilienceError {
+		if !IsFiniteF64(ratePerSec) || ratePerSec <= 0.0 {
+			return .Err(ResilienceError.InvalidConfig("ratePerSec must be finite and > 0"))
+		}
+		if !IsFiniteF64(burst) || burst < 1.0 {
+			return .Err(ResilienceError.InvalidConfig("burst must be finite and >= 1"))
+		}
+		.Ok(NewTokenBucketRaw(ratePerSec, burst))
+	}
+
+	/// Returns the configured refill rate in tokens per second.
+	pub fun RatePerSec(self) -> F64 {
+		self.ratePerSec
+	}
+
+	/// Returns the configured burst capacity.
+	pub fun Burst(self) -> F64 {
+		self.burst
+	}
+
+	/// Attempts to consume `cost` tokens at `nowMs`.
+	///
+	/// Returns `.Err(.InvalidConfig)` when `cost` is not finite or `<= 0`, and
+	/// `.Err(.LimitExceeded)` when `cost > burst` (a cost that could never fit).
+	/// Returns `.Ok(true)` when tokens were consumed, `.Ok(false)` when rate limited.
+	pub fun AllowAt(var self, cost: F64, nowMs: I64) -> Bool ! ResilienceError {
+		if !IsFiniteF64(cost) || cost <= 0.0 {
+			return .Err(ResilienceError.InvalidConfig("cost must be finite and > 0"))
+		}
+		if cost > self.burst {
+			return .Err(ResilienceError.LimitExceeded("cost exceeds burst"))
+		}
+		self.Refill(nowMs)
+		if self.tokens >= cost {
+			self.tokens = self.tokens - cost
+			if self.tokens < 0.0 {
+				self.tokens = 0.0
+			}
+			return .Ok(true)
+		}
+		.Ok(false)
+	}
+
+	/// Returns milliseconds until `cost` tokens would be available at `nowMs` (`0` if immediately affordable).
+	///
+	/// Does not consume tokens or mutate bucket state. Rejects invalid `cost` with
+	/// `.InvalidConfig` and `cost > burst` with `.LimitExceeded`.
+	pub fun WaitMsAt(self, cost: F64, nowMs: I64) -> I64 ! ResilienceError {
+		if !IsFiniteF64(cost) || cost <= 0.0 {
+			return .Err(ResilienceError.InvalidConfig("cost must be finite and > 0"))
+		}
+		if cost > self.burst {
+			return .Err(ResilienceError.LimitExceeded("cost exceeds burst"))
+		}
+		var tmp = self
+		tmp.Refill(nowMs)
+		if tmp.tokens >= cost { return .Ok(0) }
+		let needed = cost - tmp.tokens
+		let raw = needed / tmp.ratePerSec * 1000.0
+		if !IsFiniteF64(raw) || raw >= 9000000000000000000.0 { return .Ok(RES_I64_MAX) }
+		if raw <= 0.0 { return .Ok(0) }
+		let lo = raw as I64
+		let frac = raw - lo as F64
+		let ceil = if frac <= 1e-9 { lo } else { lo + 1 }
+		.Ok(ceil)
+	}
+
+	/// Returns whole/fractional tokens available at `nowMs` without mutating the bucket.
+	pub fun TokensAt(self, nowMs: I64) -> F64 {
+		var tmp = self
+		tmp.Refill(nowMs)
+		tmp.tokens
+	}
+
+	/// Seeds the bucket full at `nowMs` (idempotent reset of tokens and clock).
+	pub fun ResetAt(var self, nowMs: I64) {
+		self.seeded = true
+		self.tokens = self.burst
+		self.lastMs = nowMs
+	}
+
+	fun Refill(var self, nowMs: I64) {
+		if !self.seeded {
+			self.seeded = true
+			self.lastMs = nowMs
+			self.tokens = self.burst
+			return
+		}
+		if nowMs <= self.lastMs {
+			// Backward or equal clock: zero elapsed time, never refill or rewind `lastMs`.
+			return
+		}
+		let elapsed = ElapsedMsSince(nowMs, self.lastMs)
+		self.lastMs = nowMs
+		if self.tokens >= self.burst {
+			self.tokens = self.burst
+			return
+		}
+		let add = elapsed as F64 * self.ratePerSec / 1000.0
+		let next = self.tokens + add
+		if !IsFiniteF64(next) || next >= self.burst {
+			self.tokens = self.burst
+		} else if next <= 0.0 {
+			self.tokens = 0.0
+		} else {
+			self.tokens = next
+		}
+	}
+}

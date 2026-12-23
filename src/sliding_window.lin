@@ -1,0 +1,127 @@
+//! Deterministic dual-window (two-bucket) sliding-window rate limiter.
+//!
+//! Uses O(1) state per key: the current fixed window count plus the previous
+//! window count. The sliding estimate is:
+//!
+//!   estimated = currentCount + floor(previousCount * (windowMs - elapsed) / windowMs)
+//!
+//! A request is allowed when `estimated < limit`, then `currentCount += 1`.
+//! This is the standard two-window approximation (bounded memory per key,
+//! deterministic integer arithmetic, no per-request allocation). Backward
+//! clock movement is clamped to the last observed monotonic timestamp so no
+//! window advances early and no request is over-issued.
+
+/// Single-key dual-window sliding limiter driven by explicit `nowMs`.
+pub struct SlidingWindow {
+	limit: I64
+	windowMs: I64
+	currentStartMs: I64
+	currentCount: I64
+	previousCount: I64
+	lastMs: I64
+	seeded: Bool
+}
+
+/// Internal unchecked constructor used after config validation has passed.
+fun NewSlidingWindowRaw(limit: I64, windowMs: I64) -> SlidingWindow {
+	SlidingWindow{
+		limit: limit
+		windowMs: windowMs
+		currentStartMs: 0
+		currentCount: 0
+		previousCount: 0
+		lastMs: 0
+		seeded: false
+	}
+}
+
+def SlidingWindow {
+	/// Validates `limit >= 1` and `windowMs >= 1`, returning an empty limiter.
+	pub fun New(limit: I64, windowMs: I64) -> SlidingWindow ! ResilienceError {
+		if limit < 1 {
+			return .Err(ResilienceError.InvalidConfig("limit must be >= 1"))
+		}
+		if windowMs < 1 {
+			return .Err(ResilienceError.InvalidConfig("windowMs must be >= 1"))
+		}
+		.Ok(NewSlidingWindowRaw(limit, windowMs))
+	}
+
+	/// Returns the configured per-window request limit.
+	pub fun Limit(self) -> I64 {
+		self.limit
+	}
+
+	/// Returns the configured window duration in milliseconds.
+	pub fun WindowMs(self) -> I64 {
+		self.windowMs
+	}
+
+	/// Attempts to admit one request at `nowMs`.
+	///
+	/// Advances at most one previous window on boundary crossings (a forward jump
+	/// of >= 2 windows discards stale counts). Returns true and increments the
+	/// current window when the weighted estimate is below `limit`.
+	pub fun AllowAt(var self, nowMs: I64) -> Bool {
+		let eff = self.EffectiveNow(nowMs)
+		self.AdvanceWindow(eff)
+		if self.EstimatedCount(eff) >= self.limit { return false }
+		self.currentCount += 1
+		true
+	}
+
+	/// Returns the weighted estimated count at `nowMs` without mutating state.
+	pub fun UsedAt(self, nowMs: I64) -> I64 {
+		var tmp = self
+		let eff = tmp.EffectiveNow(nowMs)
+		tmp.AdvanceWindow(eff)
+		tmp.EstimatedCount(eff)
+	}
+
+	/// Resets the window to empty and seeds the clock at `nowMs`.
+	pub fun ResetAt(var self, nowMs: I64) {
+		self.currentStartMs = nowMs
+		self.currentCount = 0
+		self.previousCount = 0
+		self.lastMs = nowMs
+		self.seeded = true
+	}
+
+	/// Seeds the clock and returns the monotonic-clamped effective timestamp.
+	fun EffectiveNow(var self, nowMs: I64) -> I64 {
+		if !self.seeded {
+			self.seeded = true
+			self.lastMs = nowMs
+			self.currentStartMs = nowMs
+			self.currentCount = 0
+			self.previousCount = 0
+			return nowMs
+		}
+		self.lastMs = ClampNowMs(self.lastMs, nowMs)
+		self.lastMs
+	}
+
+	fun AdvanceWindow(var self, nowMs: I64) {
+		let elapsed = ElapsedMsSince(nowMs, self.currentStartMs)
+		if elapsed < self.windowMs { return }
+		let windows = elapsed / self.windowMs
+		if windows >= 2 {
+			self.previousCount = 0
+		} else {
+			self.previousCount = self.currentCount
+		}
+		self.currentCount = 0
+		let rem = elapsed % self.windowMs
+		self.currentStartMs = nowMs - rem
+	}
+
+	/// Weighted estimate for the current position inside the current window.
+	@NoGC
+	fun EstimatedCount(self, nowMs: I64) -> I64 {
+		let elapsed = ElapsedMsSince(nowMs, self.currentStartMs)
+		if elapsed >= self.windowMs { return 0 }
+		let remaining = self.windowMs - elapsed
+		let weighted = SatMulNonNeg(self.previousCount, remaining) / self.windowMs
+		SatAddNonNeg(self.currentCount, weighted)
+	}
+}

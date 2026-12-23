@@ -1,0 +1,101 @@
+//! Bounded-concurrency bulkhead implemented over a `Channel[Bool]` permit pool.
+//!
+//! Public contract: `Bulkhead.New(maxConcurrent: I64) ! ResilienceError`,
+//! `TryAcquire() -> Bool`, `AcquireTimeoutMs(timeoutMs: I64) -> Bool`, `Release()`.
+//! `TryAcquire` is deterministic. `AcquireTimeoutMs` polls with a monotonic
+//! deadline (`time.Instant`) and yields briefly between attempts. Exactly
+//! `maxConcurrent` permits exist; extra `Release()` calls are ignored at capacity.
+
+import std.time
+
+struct BulkheadState {
+	permits: Channel[Bool]
+	maxConcurrent: I64
+}
+
+/// Concurrency-safe bounded bulkhead (permit semaphore).
+pub struct Bulkhead {
+	state: ^BulkheadState
+}
+
+fun NewBulkheadRaw(maxConcurrent: I64) -> Bulkhead {
+	let permits = Channel[Bool].New(maxConcurrent)
+	var i: I64 = 0
+	for i < maxConcurrent {
+		_ = permits.TrySend(true)
+		i += 1
+	}
+	let state = box BulkheadState{ permits: permits; maxConcurrent: maxConcurrent }
+	Bulkhead{ state: state }
+}
+
+def Bulkhead {
+	/// Validates `maxConcurrent >= 1` and builds a bulkhead with that many permits.
+	pub fun New(maxConcurrent: I64) -> Bulkhead ! ResilienceError {
+		if maxConcurrent < 1 {
+			return .Err(ResilienceError.InvalidConfig("maxConcurrent must be >= 1"))
+		}
+		.Ok(NewBulkheadRaw(maxConcurrent))
+	}
+
+	/// Returns the configured maximum concurrency.
+	pub fun Capacity(self) -> I64 {
+		(*self.state).maxConcurrent
+	}
+
+	/// Returns currently free permits (best-effort snapshot; `<= maxConcurrent`).
+	pub fun Available(self) -> I64 {
+		let st = self.state
+		let n = (*st).permits.Len()
+		let cap = (*st).maxConcurrent
+		if n < 0 { return 0 }
+		if n > cap { return cap }
+		n
+	}
+
+	/// Returns currently held permits (best-effort snapshot; `0..maxConcurrent`).
+	pub fun InUse(self) -> I64 {
+		self.Capacity() - self.Available()
+	}
+
+	/// Non-blocking permit acquisition; returns true if a permit was taken.
+	pub fun TryAcquire(self) -> Bool {
+		let permits = (*self.state).permits
+		match permits.TryRecv() {
+			.Ok(_) => true
+			.Empty => false
+			.Closed => false
+		}
+	}
+
+	/// Acquires a permit, waiting up to `timeoutMs` milliseconds.
+	///
+	/// `timeoutMs <= 0` performs only one non-blocking attempt. Returns false on
+	/// timeout or if the channel is unexpectedly closed.
+	pub fun AcquireTimeoutMs(self, timeoutMs: I64) -> Bool {
+		let permits = (*self.state).permits
+		match permits.TryRecv() {
+			.Ok(_) => return true
+			.Closed => return false
+			.Empty => {}
+		}
+		if timeoutMs <= 0 { return false }
+		let start = time.Instant.Now()
+		for true {
+			match permits.TryRecv() {
+				.Ok(_) => return true
+				.Closed => return false
+				.Empty => {}
+			}
+			if start.Elapsed().AsMillis() >= timeoutMs { return false }
+			time.SleepMillis(1)
+		}
+		false
+	}
+
+	/// Releases one permit back to the pool (extra releases are safely ignored at capacity).
+	pub fun Release(self) {
+		let permits = (*self.state).permits
+		_ = permits.TrySend(true)
+	}
+}

@@ -1,0 +1,237 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.rand
+import std.testing
+
+@Test
+fun TestInvalidConfigMatrix(t: ^testing.Test) {
+	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ maxAttempts: 0 }), .InvalidConfig, "maxAttempts 0")
+	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ maxAttempts: -1 }), .InvalidConfig, "maxAttempts -1")
+	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ baseDelayMs: -1 }), .InvalidConfig, "baseDelayMs -1")
+	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ baseDelayMs: 100; maxDelayMs: 99 }), .InvalidConfig, "maxDelay < base")
+	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ maxElapsedMs: 0 }), .InvalidConfig, "maxElapsedMs 0")
+	ExpectErrKind(t, RetryPolicy.Fixed(100, 0), .InvalidConfig, "Fixed maxAttempts 0")
+	ExpectErrKind(t, RetryPolicy.Fixed(-1, 3), .InvalidConfig, "Fixed base -1")
+	ExpectErrKind(t, RetryPolicy.Linear(100, 0), .InvalidConfig, "Linear maxAttempts 0")
+	ExpectErrKind(t, RetryPolicy.Exponential(100, 50, 3), .InvalidConfig, "Exponential maxDelay < base")
+	ExpectErrKind(t, RetryPolicy.FullJitter(100, 1000, 0, 1000), .InvalidConfig, "FullJitter maxAttempts 0")
+
+	ExpectErrKind(t, BreakerOptions{ failureThreshold: 0 }.Validate(), .InvalidConfig, "failureThreshold 0")
+	ExpectErrKind(t, BreakerOptions{ openDurationMs: 0 }.Validate(), .InvalidConfig, "openDurationMs 0")
+	ExpectErrKind(t, BreakerOptions{ halfOpenMaxProbes: 0 }.Validate(), .InvalidConfig, "halfOpenMaxProbes 0")
+	ExpectErrKind(t, BreakerOptions{ successThreshold: 0 }.Validate(), .InvalidConfig, "successThreshold 0")
+	ExpectErrKind(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 0 }), .InvalidConfig, "CircuitBreaker.New bad")
+	ExpectErrKind(t, CircuitBreakerCore.New(BreakerOptions{ openDurationMs: -5 }), .InvalidConfig, "CircuitBreakerCore.New bad")
+
+	let nan = 0.0 / 0.0
+	let posInf = 1.0 / 0.0
+	let negInf = -1.0 / 0.0
+	ExpectErrKind(t, TokenBucket.New(0.0, 2.0), .InvalidConfig, "token rate 0")
+	ExpectErrKind(t, TokenBucket.New(-1.0, 2.0), .InvalidConfig, "token rate -1")
+	ExpectErrKind(t, TokenBucket.New(nan, 2.0), .InvalidConfig, "token rate NaN")
+	ExpectErrKind(t, TokenBucket.New(posInf, 2.0), .InvalidConfig, "token rate +Inf")
+	ExpectErrKind(t, TokenBucket.New(negInf, 2.0), .InvalidConfig, "token rate -Inf")
+	ExpectErrKind(t, TokenBucket.New(1.0, 0.0), .InvalidConfig, "token burst 0")
+	ExpectErrKind(t, TokenBucket.New(1.0, 0.5), .InvalidConfig, "token burst < 1")
+	ExpectErrKind(t, TokenBucket.New(1.0, -5.0), .InvalidConfig, "token burst -5")
+	ExpectErrKind(t, TokenBucket.New(1.0, nan), .InvalidConfig, "token burst NaN")
+	ExpectErrKind(t, TokenBucket.New(1.0, posInf), .InvalidConfig, "token burst +Inf")
+
+	ExpectErrKind(t, SlidingWindow.New(0, 100), .InvalidConfig, "window limit 0")
+	ExpectErrKind(t, SlidingWindow.New(-1, 100), .InvalidConfig, "window limit -1")
+	ExpectErrKind(t, SlidingWindow.New(2, 0), .InvalidConfig, "windowMs 0")
+	ExpectErrKind(t, SlidingWindow.New(2, -10), .InvalidConfig, "windowMs -10")
+
+	ExpectErrKind(t, KeyedLimiter.New(0, 100, 8), .InvalidConfig, "keyed limit 0")
+	ExpectErrKind(t, KeyedLimiter.New(-1, 100, 8), .InvalidConfig, "keyed limit -1")
+	ExpectErrKind(t, KeyedLimiter.New(2, 0, 8), .InvalidConfig, "keyed windowMs 0")
+	ExpectErrKind(t, KeyedLimiter.New(2, -5, 8), .InvalidConfig, "keyed windowMs -5")
+	ExpectErrKind(t, KeyedLimiter.New(2, 100, 0), .InvalidConfig, "keyed maxKeys 0")
+	ExpectErrKind(t, KeyedLimiter.New(2, 100, -3), .InvalidConfig, "keyed maxKeys -3")
+
+	ExpectErrKind(t, Bulkhead.New(0), .InvalidConfig, "bulkhead capacity 0")
+	ExpectErrKind(t, Bulkhead.New(-1), .InvalidConfig, "bulkhead capacity -1")
+}
+
+@Test
+fun TestAdversarialCostAndClockRollback(t: ^testing.Test) {
+	let nan = 0.0 / 0.0
+	let posInf = 1.0 / 0.0
+	let bucket = ExpectOkTokenBucket(t, TokenBucket.New(5.0, 2.0), "adv bucket")
+	var tb = bucket
+	ExpectErrKind(t, tb.AllowAt(0.0, 0), .InvalidConfig, "allow cost 0")
+	ExpectErrKind(t, tb.AllowAt(-1.0, 0), .InvalidConfig, "allow cost -1")
+	ExpectErrKind(t, tb.AllowAt(nan, 0), .InvalidConfig, "allow cost NaN")
+	ExpectErrKind(t, tb.AllowAt(posInf, 0), .InvalidConfig, "allow cost +Inf")
+	ExpectErrKind(t, tb.WaitMsAt(0.0, 0), .InvalidConfig, "wait cost 0")
+	ExpectErrKind(t, tb.WaitMsAt(-7.0, 0), .InvalidConfig, "wait cost -7")
+	ExpectErrKind(t, tb.WaitMsAt(nan, 0), .InvalidConfig, "wait cost NaN")
+	ExpectErrKind(t, tb.AllowAt(3.0, 0), .LimitExceeded, "allow cost > burst")
+	ExpectErrKind(t, tb.WaitMsAt(3.0, 0), .LimitExceeded, "wait cost > burst")
+	t.Assert(ExpectOkBool(t, tb.AllowAt(2.0, 1000), "drain at 1000"), "consume burst at 1000")
+	t.Assert(!ExpectOkBool(t, tb.AllowAt(1.0, 500), "rollback consume"), "clock rollback must not refill")
+	t.Assert(tb.TokensAt(500) == 0.0, "rollback keeps zero tokens")
+	t.Equal(ExpectOkWait(t, tb.WaitMsAt(1.0, 500), "rollback wait"), 200, "rollback wait uses clamped clock")
+	t.Assert(!ExpectOkBool(t, tb.AllowAt(1.0, 1199), "before refill"), "199ms at 5/s is < 1 token")
+	t.Assert(ExpectOkBool(t, tb.AllowAt(1.0, 1200), "at refill"), "200ms at 5/s adds exactly 1 token")
+
+	// Huge elapsed and extreme timestamps never overflow or issue extra tokens.
+	let extreme = ExpectOkTokenBucket(t, TokenBucket.New(1.0, 2.0), "extreme bucket")
+	var ex = extreme
+	t.Assert(ExpectOkBool(t, ex.AllowAt(2.0, 0), "drain at zero"), "drain at 0")
+	t.Assert(!ExpectOkBool(t, ex.AllowAt(1.0, -9223372036854775807), "rollback far behind denies"), "rollback denies refill")
+	t.Assert(ex.TokensAt(9223372036854775807) == 2.0, "huge elapsed refills to cap safely")
+	t.Assert(ExpectOkBool(t, ex.AllowAt(2.0, 9223372036854775807), "drain at max"), "drain at I64_MAX")
+	t.Assert(ex.TokensAt(9223372036854775807) == 0.0, "no time left at I64_MAX after drain")
+	t.Assert(!ExpectOkBool(t, ex.AllowAt(1.0, 0), "rollback after max"), "rollback after max denies")
+
+	let window = ExpectOkSlidingWindow(t, SlidingWindow.New(2, 100), "adv window")
+	var win = window
+	t.Assert(win.AllowAt(0), "window allow 1 at 0")
+	t.Assert(win.AllowAt(0), "window allow 2 at 0")
+	t.Assert(!win.AllowAt(0), "window deny 3 at 0")
+	t.Assert(!win.AllowAt(-100), "rollback clamps to last clock")
+	t.Equal(win.UsedAt(-100), 2, "rollback keeps entries active")
+	// Dual-window: at t = 100 elapsed = 100 -> previousCount = 2, remaining = 100 -> weighted = 2 (still full).
+	// At t = 150 remaining = 50 -> weighted = 1 -> 1 request allowed.
+	t.Assert(!win.AllowAt(100), "dual window at exact boundary still weighted at 2")
+	t.Assert(win.AllowAt(150), "dual window half-way allows 1")
+	t.Assert(!win.AllowAt(150), "dual window denies beyond limit")
+	let winExt = ExpectOkSlidingWindow(t, SlidingWindow.New(2, 100), "ext window")
+	var we = winExt
+	t.Assert(we.AllowAt(-9223372036854775807), "window drain 1 at min")
+	t.Assert(we.AllowAt(-9223372036854775807), "window drain 2 at min")
+	t.Assert(we.AllowAt(9223372036854775807), "extreme elapsed expires safely")
+
+	let cb = ExpectOkBreaker(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 100 }), "adv breaker")
+	cb.RecordFailureAt(0)
+	t.Assert(!cb.AllowAt(-1000), "breaker rollback does not expire")
+	t.Equal(cb.StateAt(-1000).ToString(), "Open", "breaker rollback stays Open")
+	t.Equal(cb.StateAt(9223372036854775807).ToString(), "HalfOpen", "breaker extreme future expires safely")
+	let cbMin = ExpectOkBreaker(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 100 }), "min breaker")
+	cbMin.RecordFailureAt(-9223372036854775807)
+	t.Equal(cbMin.StateAt(0).ToString(), "HalfOpen", "opened at I64_MIN+1 expires safely at 0")
+
+	let keyed = ExpectOkKeyed(t, KeyedLimiter.New(2, 100, 4), "adv keyed")
+	t.Assert(keyed.AllowAt("a", 0), "keyed first")
+	t.Assert(keyed.AllowAt("a", -500), "rollback does not expire key")
+	t.Assert(!keyed.AllowAt("a", -500), "quota still conserved under rollback")
+	t.Equal(keyed.Expirations(), 0, "no idle expiration on rollback")
+}
+
+@Test
+fun TestAdversarialForgedKeysStayBounded(t: ^testing.Test) {
+	let kl = ExpectOkKeyed(t, KeyedLimiter.New(2, 500, 16), "forged keyed limiter")
+	var i: I64 = 0
+	for i < 1016 {
+		let key = "ip-" + i.ToString()
+		t.Assert(kl.AllowAt(key, 0), "forged key request")
+		t.Assert(kl.KeyCount() <= 16, "forged keys never exceed maxKeys")
+		i += 1
+	}
+	t.Equal(kl.KeyCount(), 16, "final key count equals maxKeys")
+	t.Equal(kl.Evictions(), 1000, "exactly maxKeys+1000 - maxKeys evictions")
+	// At expiry (2 * windowMs = 1000) the next full-map insert prunes all idle keys first instead of evicting.
+	t.Assert(kl.AllowAt("fresh", 1000), "fresh key allowed")
+	t.Equal(kl.KeyCount(), 1, "expired keys were pruned before inserting fresh")
+	t.Equal(kl.Expirations(), 16, "16 idle keys expired")
+
+	let sw = ExpectOkKeyed(t, KeyedLimiter.New(2, 100, 8), "forged keyed limiter 2")
+	var j: I64 = 0
+	for j < 1008 {
+		let key = "win-" + j.ToString()
+		t.Assert(sw.AllowAt(key, j), "forged request")
+		t.Assert(sw.KeyCount() <= 8, "forged keys never exceed maxKeys")
+		j += 1
+	}
+	t.Equal(sw.KeyCount(), 8, "final key count equals maxKeys")
+	t.Assert(sw.Evictions() + sw.Expirations() == 1000, "all overflow keys accounted for by eviction or expiration")
+}
+
+@Test
+fun TestAdversarialOverflowDelaysAndJitter(t: ^testing.Test) {
+	let maxI64: I64 = 9223372036854775807
+	let expMax = RetryPolicy{
+		backoff: .Exponential
+		baseDelayMs: maxI64
+		maxDelayMs: maxI64
+		maxAttempts: 2
+		maxElapsedMs: 1
+		jitter: false
+	}
+	t.Equal(expMax.ComputeBaseDelayMs(1000), maxI64, "exp base=max stays max")
+	let linMax = RetryPolicy{
+		backoff: .Linear
+		baseDelayMs: maxI64
+		maxDelayMs: maxI64
+		maxAttempts: 2
+		maxElapsedMs: 1
+		jitter: false
+	}
+	t.Equal(linMax.ComputeBaseDelayMs(1000), maxI64, "linear base=max stays max")
+	let linOne = RetryPolicy{
+		backoff: .Linear
+		baseDelayMs: 1
+		maxDelayMs: maxI64
+		maxAttempts: 2
+		maxElapsedMs: 1
+		jitter: false
+	}
+	t.Equal(linOne.ComputeBaseDelayMs(1000), 1000, "linear base=1 attempt=1000 is 1000 no overflow")
+	let fixedMax = RetryPolicy{
+		backoff: .Fixed
+		baseDelayMs: maxI64
+		maxDelayMs: maxI64
+		maxAttempts: 2
+		maxElapsedMs: 1
+		jitter: false
+	}
+	t.Equal(fixedMax.ComputeBaseDelayMs(1000), maxI64, "fixed max")
+	let jitterMax = RetryPolicy{
+		backoff: .Exponential
+		baseDelayMs: 1
+		maxDelayMs: maxI64
+		maxAttempts: 2
+		maxElapsedMs: 1
+		jitter: true
+	}
+	var rng = rand.Rng.FromSeed(777 as U64)
+	var k: I64 = 0
+	for k < 32 {
+		let d = jitterMax.NextDelayMs(1000, var rng)
+		t.Assert(d >= 0, "FullJitter at I64_MAX never negative")
+		k += 1
+	}
+	t.Assert(!fixedMax.ShouldRetry(1, maxI64), "ShouldRetry false at max elapsed")
+	t.Assert(!fixedMax.ShouldRetry(1, -9223372036854775807), "ShouldRetry false at negative elapsed")
+	match fixedMax.NextDelayMsWithin(1, maxI64 - 10, var rng) {
+		.Some(_) => t.Fail("NextDelayMsWithin should be None when delay exceeds remaining budget")
+		.None => {}
+	}
+	match fixedMax.NextDelayMsWithin(1, 0, var rng) {
+		.Some(_) => t.Fail("NextDelayMsWithin should be None when delay exceeds maxElapsedMs")
+		.None => {}
+	}
+	let zeroMax = RetryPolicy{
+		backoff: .Fixed
+		baseDelayMs: 0
+		maxDelayMs: 0
+		maxAttempts: 2
+		maxElapsedMs: maxI64
+		jitter: false
+	}
+	t.Equal(zeroMax.ComputeBaseDelayMs(1000), 0, "zero delay max attempts")
+	t.Equal(zeroMax.NextDelayMs(1000, var rng), 0, "zero delay with rng")
+	let capZero = RetryPolicy{
+		backoff: .Exponential
+		baseDelayMs: 100
+		maxDelayMs: 0
+		maxAttempts: 2
+		maxElapsedMs: maxI64
+		jitter: false
+	}
+	// Unsafe config is rejected by Validate, but delay math still clamps defensively.
+	ExpectErrKind(t, capZero.Validate(), .InvalidConfig, "defensive cap < base invalid")
+	t.Equal(capZero.ComputeBaseDelayMs(1000), 0, "defensive cap zero clamps")
+	t.Equal(RetryPolicy.Default().ShouldRetry(1, 0), true, "default policy allows retry after 1")
+}

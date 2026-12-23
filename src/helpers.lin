@@ -1,0 +1,49 @@
+//! Internal overflow-safe integer / float helpers shared across resilience modules.
+
+const RES_I64_MAX: I64 = 9223372036854775807
+
+/// Saturating multiply for non-negative values (`a <= 0 || b <= 0` yields `0`).
+///
+/// Returns `I64_MAX` instead of wrapping when the product would overflow.
+@NoGC
+fun SatMulNonNeg(a: I64, b: I64) -> I64 {
+	if a <= 0 || b <= 0 { return 0 }
+	if a > RES_I64_MAX / b { return RES_I64_MAX }
+	a * b
+}
+
+/// Saturating add for non-negative values, clamping overflow to `I64_MAX`.
+@NoGC
+fun SatAddNonNeg(a: I64, b: I64) -> I64 {
+	let x = if a < 0 { 0 } else { a }
+	let y = if b < 0 { 0 } else { b }
+	if x > RES_I64_MAX - y { return RES_I64_MAX }
+	x + y
+}
+
+/// Elapsed milliseconds from `sinceMs` to `nowMs`, clamped to `[0, I64_MAX]`.
+///
+/// A backward clock (`nowMs < sinceMs`) yields `0`, and a difference that would
+/// overflow `I64` clamps to `I64_MAX`; this helper never panics or wraps negative.
+@NoGC
+fun ElapsedMsSince(nowMs: I64, sinceMs: I64) -> I64 {
+	if nowMs <= sinceMs { return 0 }
+	if sinceMs < 0 && nowMs > RES_I64_MAX + sinceMs { return RES_I64_MAX }
+	nowMs - sinceMs
+}
+
+/// Clamps a timestamp against the last observed timestamp (monotonic floor).
+@NoGC
+fun ClampNowMs(lastMs: I64, nowMs: I64) -> I64 {
+	if nowMs < lastMs {
+		lastMs
+	} else {
+		nowMs
+	}
+}
+
+/// Returns true when an `F64` is neither NaN nor infinite.
+@NoGC
+fun IsFiniteF64(v: F64) -> Bool {
+	v - v == 0.0
+}

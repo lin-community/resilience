@@ -1,0 +1,149 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.rand
+import std.testing
+
+@Bench
+fun BenchTokenBucketAllow(b: ^testing.Bench) {
+	let buckets = List[TokenBucket].WithCapacity(4)
+	buckets.Push(NewTokenBucketRaw(10000.0, 1000.0))
+	buckets.Push(NewTokenBucketRaw(20000.0, 2000.0))
+	buckets.Push(NewTokenBucketRaw(5000.0, 500.0))
+	buckets.Push(NewTokenBucketRaw(40000.0, 4000.0))
+	let counter: List[I64] = [0]
+	let clock: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % 4
+		let nowMs = clock[0]
+		var bucket = buckets[idx]
+		let ok = match bucket.AllowAt(1.0, nowMs) {
+			.Ok(v) => v
+			.Err(e) => panic ("bench Bucket AllowAt failed: " + e.ToString())
+		}
+		buckets.Set(idx, bucket)
+		let consumed = if ok { 1 as I64 } else { 0 as I64 }
+		b.Keep(consumed)
+		sink.Set(0, sink[0] + consumed)
+		clock.Set(0, nowMs + 1)
+		counter.Set(0, counter[0] + 1)
+	})
+	if sink[0] <= 0 {
+		panic "bench BenchTokenBucketAllow sink was not consumed"
+	}
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchSlidingWindowAllow(b: ^testing.Bench) {
+	let windows = List[SlidingWindow].WithCapacity(4)
+	windows.Push(NewSlidingWindowRaw(8, 32))
+	windows.Push(NewSlidingWindowRaw(12, 32))
+	windows.Push(NewSlidingWindowRaw(16, 32))
+	windows.Push(NewSlidingWindowRaw(20, 32))
+	let counter: List[I64] = [0]
+	let clock: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % 4
+		let nowMs = clock[0]
+		var window = windows[idx]
+		let ok = window.AllowAt(nowMs)
+		windows.Set(idx, window)
+		let used = window.UsedAt(nowMs)
+		let signal = if ok { used + 1 } else { 0 }
+		b.Keep(signal)
+		sink.Set(0, sink[0] + signal)
+		clock.Set(0, nowMs + 1)
+		counter.Set(0, counter[0] + 1)
+	})
+	if sink[0] <= 0 {
+		panic "bench BenchSlidingWindowAllow sink was not consumed"
+	}
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchCircuitBreakerAllow(b: ^testing.Bench) {
+	let breakers = List[CircuitBreaker].WithCapacity(4)
+	breakers.Push(CircuitBreaker.Default())
+	breakers.Push(CircuitBreaker.Default())
+	breakers.Push(CircuitBreaker.Default())
+	breakers.Push(CircuitBreaker.Default())
+	let counter: List[I64] = [0]
+	let clock: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % 4
+		let nowMs = clock[0]
+		let breaker = breakers[idx]
+		let allowed = breaker.AllowAt(nowMs)
+		if allowed && counter[0] % 4 == 0 {
+			breaker.RecordSuccessAt(nowMs)
+		}
+		let signal = if allowed { 1 as I64 } else { 0 as I64 }
+		b.Keep(signal)
+		sink.Set(0, sink[0] + signal)
+		clock.Set(0, nowMs + 1)
+		counter.Set(0, counter[0] + 1)
+	})
+	if sink[0] <= 0 {
+		panic "bench BenchCircuitBreakerAllow sink was not consumed"
+	}
+	b.Keep(sink[0])
+}
+
+@Bench
+fun BenchRetryDelayCalc(b: ^testing.Bench) {
+	let policies = List[RetryPolicy].WithCapacity(4)
+	policies.Push(RetryPolicy{
+		backoff: .Exponential
+		baseDelayMs: 10
+		maxDelayMs: 5000
+		maxAttempts: 30
+		maxElapsedMs: 60000
+		jitter: false
+	})
+	policies.Push(RetryPolicy{
+		backoff: .Linear
+		baseDelayMs: 5
+		maxDelayMs: 1000
+		maxAttempts: 30
+		maxElapsedMs: 60000
+		jitter: false
+	})
+	policies.Push(RetryPolicy{
+		backoff: .Fixed
+		baseDelayMs: 25
+		maxDelayMs: 1000
+		maxAttempts: 30
+		maxElapsedMs: 60000
+		jitter: false
+	})
+	policies.Push(RetryPolicy{
+		backoff: .Exponential
+		baseDelayMs: 10
+		maxDelayMs: 5000
+		maxAttempts: 30
+		maxElapsedMs: 60000
+		jitter: true
+	})
+	let rngs: List[rand.Rng] = [rand.Rng.FromSeed(0xB3E4C5D6 as U64)]
+	let counter: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let idx = counter[0] % 4
+		let attempt = 1 + counter[0] % 25
+		let policy = policies[idx]
+		var rng = rngs[0]
+		let delay = policy.NextDelayMs(attempt, var rng)
+		rngs.Set(0, rng)
+		b.Keep(delay)
+		sink.Set(0, sink[0] + delay)
+		counter.Set(0, counter[0] + 1)
+	})
+	if sink[0] <= 0 {
+		panic "bench BenchRetryDelayCalc sink was not consumed"
+	}
+	b.Keep(sink[0])
+}

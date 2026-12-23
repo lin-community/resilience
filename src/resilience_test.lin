@@ -1,0 +1,349 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.rand
+import std.testing
+import std.time
+
+fun ExpectErrKind[T](t: ^testing.Test, res: T ! ResilienceError, kind: ResilienceErrorKind, label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected error " + kind.ToString() + " for " + label + ", got Ok")
+		.Err(e) => t.Equal(e.kind.ToString(), kind.ToString(), label + " error kind")
+	}
+}
+
+fun ExpectOkPolicy(t: ^testing.Test, res: RetryPolicy ! ResilienceError, label: String) -> RetryPolicy {
+	match res {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("expected Ok policy for " + label + ": " + e.ToString())
+			RetryPolicy.Default()
+		}
+	}
+}
+
+fun ExpectOkTokenBucket(t: ^testing.Test, res: TokenBucket ! ResilienceError, label: String) -> TokenBucket {
+	match res {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("expected Ok TokenBucket for " + label + ": " + e.ToString())
+			NewTokenBucketRaw(1.0, 1.0)
+		}
+	}
+}
+
+fun ExpectOkSlidingWindow(t: ^testing.Test, res: SlidingWindow ! ResilienceError, label: String) -> SlidingWindow {
+	match res {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("expected Ok SlidingWindow for " + label + ": " + e.ToString())
+			NewSlidingWindowRaw(1, 1)
+		}
+	}
+}
+
+fun ExpectOkBreaker(t: ^testing.Test, res: CircuitBreaker ! ResilienceError, label: String) -> CircuitBreaker {
+	match res {
+		.Ok(cb) => cb
+		.Err(e) => {
+			t.Fail("expected Ok CircuitBreaker for " + label + ": " + e.ToString())
+			CircuitBreaker.Default()
+		}
+	}
+}
+
+fun ExpectOkKeyed(t: ^testing.Test, res: KeyedLimiter ! ResilienceError, label: String) -> KeyedLimiter {
+	match res {
+		.Ok(kl) => kl
+		.Err(e) => {
+			t.Fail("expected Ok KeyedLimiter for " + label + ": " + e.ToString())
+			match KeyedLimiter.New(1, 1000, 1) {
+				.Ok(fallback) => fallback
+				.Err(_) => panic "KeyedLimiter fallback construction failed"
+			}
+		}
+	}
+}
+
+fun ExpectOkBool(t: ^testing.Test, res: Bool ! ResilienceError, label: String) -> Bool {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("expected Ok bool for " + label + ": " + e.ToString())
+			false
+		}
+	}
+}
+
+fun ExpectOkWait(t: ^testing.Test, res: I64 ! ResilienceError, label: String) -> I64 {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("expected Ok wait for " + label + ": " + e.ToString())
+			0
+		}
+	}
+}
+
+@Test
+fun TestErrorFormatting(t: ^testing.Test) {
+	let e = ResilienceError.New(.InvalidConfig, "bad value")
+	t.Equal(e.ToString(), "resilience: InvalidConfig: bad value", "error ToString includes kind/message")
+	t.Equal(e.Kind().ToString(), "InvalidConfig", "Kind accessor")
+	t.Equal(ResilienceError.InvalidConfig("x").ToString(), "resilience: InvalidConfig: x", "InvalidConfig helper")
+	t.Equal(ResilienceError.LimitExceeded("y").ToString(), "resilience: LimitExceeded: y", "LimitExceeded helper")
+	t.Equal(ResilienceError.CircuitOpen("z").ToString(), "resilience: CircuitOpen: z", "CircuitOpen helper")
+	t.Equal(ResilienceError.BulkheadFull("b").ToString(), "resilience: BulkheadFull: b", "BulkheadFull helper")
+	t.Equal(ResilienceError.Timeout("t").ToString(), "resilience: Timeout: t", "Timeout helper")
+	t.Equal(ResilienceError.New(.LimitExceeded, "").ToString(), "resilience: LimitExceeded", "empty message omits colon")
+	t.Equal(ResilienceErrorKind.InvalidConfig.ToString(), "InvalidConfig", "kind InvalidConfig")
+	t.Equal(ResilienceErrorKind.LimitExceeded.ToString(), "LimitExceeded", "kind LimitExceeded")
+	t.Equal(ResilienceErrorKind.CircuitOpen.ToString(), "CircuitOpen", "kind CircuitOpen")
+	t.Equal(ResilienceErrorKind.BulkheadFull.ToString(), "BulkheadFull", "kind BulkheadFull")
+	t.Equal(ResilienceErrorKind.Timeout.ToString(), "Timeout", "kind Timeout")
+	t.Equal(BackoffKind.Fixed.ToString(), "fixed", "backoff fixed")
+	t.Equal(BackoffKind.Linear.ToString(), "linear", "backoff linear")
+	t.Equal(BackoffKind.Exponential.ToString(), "exponential", "backoff exponential")
+}
+
+@Test
+fun TestRetryBackoffGolden(t: ^testing.Test) {
+	let defaults = RetryPolicy.Default()
+	t.Equal(defaults.maxAttempts, 3, "default maxAttempts")
+	t.Equal(defaults.baseDelayMs, 100, "default baseDelayMs")
+	t.Equal(defaults.maxDelayMs, 5000, "default maxDelayMs")
+	t.Equal(defaults.maxElapsedMs, 15000, "default maxElapsedMs")
+	t.Equal(defaults.backoff.ToString(), "exponential", "default backoff")
+	t.Assert(defaults.jitter, "default jitter enabled")
+
+	let fixedP = ExpectOkPolicy(t, RetryPolicy.Fixed(100, 3), "Fixed")
+	t.Equal(fixedP.ComputeBaseDelayMs(1), 100, "fixed attempt1")
+	t.Equal(fixedP.ComputeBaseDelayMs(2), 100, "fixed attempt2")
+	t.Equal(fixedP.ComputeBaseDelayMs(1000), 100, "fixed attempt1000")
+
+	let linearP = RetryPolicy{
+		maxAttempts: 3
+		baseDelayMs: 100
+		maxDelayMs: 1000
+		maxElapsedMs: 60000
+		backoff: .Linear
+		jitter: false
+	}
+	t.Equal(linearP.ComputeBaseDelayMs(1), 100, "linear attempt1")
+	t.Equal(linearP.ComputeBaseDelayMs(2), 200, "linear attempt2")
+	t.Equal(linearP.ComputeBaseDelayMs(3), 300, "linear attempt3")
+	t.Equal(linearP.ComputeBaseDelayMs(20), 1000, "linear capped at max")
+	t.Equal(linearP.ComputeBaseDelayMs(1000), 1000, "linear attempt1000 capped")
+	t.Equal(linearP.ComputeBaseDelayMs(-5), 100, "linear attempt<1 clamps to 1")
+
+	let expP = RetryPolicy{
+		maxAttempts: 10
+		baseDelayMs: 50
+		maxDelayMs: 10000
+		maxElapsedMs: 60000
+		backoff: .Exponential
+		jitter: false
+	}
+	t.Equal(expP.ComputeBaseDelayMs(1), 50, "exp attempt1")
+	t.Equal(expP.ComputeBaseDelayMs(2), 100, "exp attempt2")
+	t.Equal(expP.ComputeBaseDelayMs(3), 200, "exp attempt3")
+	t.Equal(expP.ComputeBaseDelayMs(4), 400, "exp attempt4")
+	t.Equal(expP.ComputeBaseDelayMs(5), 800, "exp attempt5")
+	t.Equal(expP.ComputeBaseDelayMs(6), 1600, "exp attempt6")
+	t.Equal(expP.ComputeBaseDelayMs(7), 3200, "exp attempt7")
+	t.Equal(expP.ComputeBaseDelayMs(8), 6400, "exp attempt8")
+	t.Equal(expP.ComputeBaseDelayMs(9), 10000, "exp attempt9 capped")
+	t.Equal(expP.ComputeBaseDelayMs(30), 10000, "exp attempt30 capped")
+	t.Equal(expP.ComputeBaseDelayMs(31), 10000, "exp shift>=30 caps immediately")
+	t.Equal(expP.ComputeBaseDelayMs(1000), 10000, "exp attempt1000 capped")
+
+	let maxI64: I64 = 9223372036854775807
+	let overflowP = RetryPolicy{
+		maxAttempts: 2
+		baseDelayMs: 1
+		maxDelayMs: maxI64
+		maxElapsedMs: 60000
+		backoff: .Exponential
+		jitter: false
+	}
+	t.Equal(overflowP.ComputeBaseDelayMs(1000), maxI64, "exp attempt1000 saturates without negative overflow")
+	t.Equal(overflowP.ComputeBaseDelayMs(31), maxI64, "exp attempt31 shift ceiling saturates to cap")
+	let zeroP = RetryPolicy{
+		maxAttempts: 2
+		baseDelayMs: 0
+		maxDelayMs: 0
+		maxElapsedMs: 1
+		backoff: .Exponential
+		jitter: false
+	}
+	t.Equal(zeroP.ComputeBaseDelayMs(1000), 0, "zero base stays zero")
+	t.Equal(zeroP.ComputeBaseDelayMs(1), 0, "zero base attempt1")
+
+	// Default policy jitter is deterministic with an injected Rng and stays within [0, raw].
+	var rngA = rand.Rng.FromSeed(0x12345678 as U64)
+	var rngB = rand.Rng.FromSeed(0x12345678 as U64)
+	var i: I64 = 0
+	var anyBelowRaw = false
+	for i < 16 {
+		let attempt = i + 1
+		let raw = defaults.ComputeBaseDelayMs(attempt)
+		let a = defaults.NextDelayMs(attempt, var rngA)
+		let b = defaults.NextDelayMs(attempt, var rngB)
+		t.Equal(a, b, "FullJitter deterministic for same seed at attempt " + attempt.ToString())
+		t.Assert(a >= 0 && a <= raw, "FullJitter within [0, raw]")
+		if a < raw {
+			anyBelowRaw = true
+		}
+		i += 1
+	}
+	t.Assert(anyBelowRaw, "FullJitter should produce values below raw cap at least once")
+	let jitterP = ExpectOkPolicy(t, RetryPolicy.FullJitter(100, 1000, 5, 60000), "FullJitter")
+	var rngC = rand.Rng.FromSeed(99 as U64)
+	t.Assert(jitterP.NextDelayMs(10, var rngC) <= 1000, "FullJitter capped")
+
+	// maxAttempts / maxElapsedMs budget helpers.
+	let budgetP = RetryPolicy{
+		maxAttempts: 3
+		baseDelayMs: 400
+		maxDelayMs: 400
+		maxElapsedMs: 1000
+		backoff: .Fixed
+		jitter: false
+	}
+	t.Assert(budgetP.ShouldRetry(1, 0), "ShouldRetry after 1 attempt")
+	t.Assert(budgetP.ShouldRetry(2, 999), "ShouldRetry after 2 attempts within budget")
+	t.Assert(!budgetP.ShouldRetry(3, 0), "ShouldRetry false at maxAttempts")
+	t.Assert(!budgetP.ShouldRetry(0, 0), "ShouldRetry false for 0 attempts done")
+	t.Assert(!budgetP.ShouldRetry(1, -1), "ShouldRetry false for negative elapsed")
+	t.Assert(!budgetP.ShouldRetry(1, 1000), "ShouldRetry false at elapsed budget boundary")
+	var rng = rand.Rng.FromSeed(99 as U64)
+	let some = match budgetP.NextDelayMsWithin(1, 0, var rng) {
+		.Some(v) => v
+		.None => {
+			t.Fail("NextDelayMsWithin expected Some for attempt 1 elapsed 0")
+			0
+		}
+	}
+	t.Equal(some, 400, "NextDelayMsWithin first retry delay")
+	match budgetP.NextDelayMsWithin(2, 700, var rng) {
+		.Some(_) => t.Fail("NextDelayMsWithin must be None when delay exceeds remaining budget")
+		.None => {}
+	}
+	match budgetP.NextDelayMsWithin(3, 0, var rng) {
+		.Some(_) => t.Fail("NextDelayMsWithin must be None at maxAttempts")
+		.None => {}
+	}
+}
+
+@Test
+fun TestCircuitBreakerTransitionGraph(t: ^testing.Test) {
+	let opts = BreakerOptions{
+		failureThreshold: 3
+		openDurationMs: 100
+		halfOpenMaxProbes: 2
+		successThreshold: 2
+	}
+	let cb = ExpectOkBreaker(t, CircuitBreaker.New(opts), "breaker")
+	t.Equal(cb.StateAt(0).ToString(), "Closed", "initial Closed")
+	t.Assert(cb.AllowAt(0), "Closed allows")
+
+	cb.RecordFailureAt(10)
+	t.Equal(cb.StateAt(10).ToString(), "Closed", "1 failure stays Closed")
+	cb.RecordSuccessAt(11)
+	cb.RecordFailureAt(20)
+	cb.RecordFailureAt(21)
+	t.Equal(cb.StateAt(21).ToString(), "Closed", "success resets failure streak; 2 failures below threshold")
+	cb.RecordFailureAt(22)
+	t.Equal(cb.StateAt(22).ToString(), "Open", "threshold failure trips Open")
+	t.Assert(!cb.AllowAt(22), "Open blocks immediately")
+	t.Assert(!cb.AllowAt(121), "Open blocks one ms before openDuration")
+	t.Equal(cb.StateAt(121).ToString(), "Open", "StateAt still Open at 121")
+	t.Equal(cb.StateAt(122).ToString(), "HalfOpen", "StateAt advances to HalfOpen at exact deadline")
+	t.Assert(cb.AllowAt(122), "HalfOpen probe 1 admitted")
+	t.Assert(cb.AllowAt(123), "HalfOpen probe 2 admitted")
+	t.Assert(!cb.AllowAt(123), "HalfOpen probe cap blocks third concurrent probe")
+	cb.RecordSuccessAt(124)
+	t.Equal(cb.StateAt(124).ToString(), "HalfOpen", "1/2 successes stays HalfOpen")
+	t.Assert(cb.AllowAt(124), "probe slot released after success")
+	cb.RecordFailureAt(125)
+	t.Equal(cb.StateAt(125).ToString(), "Open", "HalfOpen failure reopens immediately")
+	t.Assert(!cb.AllowAt(224), "re-opened blocks until new deadline")
+	t.Equal(cb.StateAt(225).ToString(), "HalfOpen", "new cooldown elapsed at exact boundary")
+	t.Assert(cb.AllowAt(225), "new HalfOpen probe admitted")
+	cb.RecordSuccessAt(226)
+	t.Equal(cb.StateAt(226).ToString(), "HalfOpen", "1/2 successes still HalfOpen")
+	t.Assert(cb.AllowAt(226), "second probe admitted for successThreshold")
+	cb.RecordSuccessAt(227)
+	t.Equal(cb.StateAt(227).ToString(), "Closed", "successThreshold closes breaker")
+	t.Assert(cb.AllowAt(227), "Closed allows again")
+
+	// Stale outcomes while Open are ignored.
+	cb.RecordFailureAt(230)
+	cb.RecordFailureAt(231)
+	cb.RecordFailureAt(232)
+	t.Equal(cb.StateAt(232).ToString(), "Open", "tripped again at 232")
+	cb.RecordSuccessAt(233)
+	t.Equal(cb.StateAt(233).ToString(), "Open", "success while Open ignored")
+	// Clock rollback while Open never expires early.
+	t.Assert(!cb.AllowAt(100), "rollback clamps open elapsed to 0")
+	t.Equal(cb.StateAt(100).ToString(), "Open", "rollback keeps Open")
+	cb.Reset()
+	t.Equal(cb.StateAt(0).ToString(), "Closed", "Reset returns Closed")
+	cb.RecordFailureAt(-9223372036854775807)
+	cb.RecordFailureAt(0)
+	cb.RecordFailureAt(1)
+	t.Equal(cb.StateAt(1).ToString(), "Open", "opened at 1")
+	t.Equal(cb.StateAt(101).ToString(), "HalfOpen", "normal boundary after reset")
+
+	// Defaults: failureThreshold 5, openDurationMs 30000, halfOpenMaxProbes 2, successThreshold 2.
+	let defaultOpts = BreakerOptions.Default()
+	t.Equal(defaultOpts.failureThreshold, 5, "default failureThreshold")
+	t.Equal(defaultOpts.openDurationMs, 30000, "default openDurationMs")
+	t.Equal(defaultOpts.halfOpenMaxProbes, 2, "default halfOpenMaxProbes")
+	t.Equal(defaultOpts.successThreshold, 2, "default successThreshold")
+	let simple = ExpectOkBreaker(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 1 }), "simple")
+	simple.RecordFailureAt(5)
+	t.Equal(simple.StateAt(5).ToString(), "Open", "failureThreshold 1 opens immediately")
+
+	// time.Instant relative convenience + monotonic no-arg entry points.
+	let clocked = ExpectOkBreaker(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 60000 }), "clocked")
+	t.Assert(clocked.Allow(), "Allow() on fresh breaker")
+	clocked.RecordSuccess()
+	t.Equal(clocked.State().ToString(), "Closed", "State() after success Closed")
+	clocked.RecordFailure()
+	t.Equal(clocked.State().ToString(), "Open", "RecordFailure() opens")
+	t.Assert(!clocked.Allow(), "Allow() false while Open")
+	let instant = time.Instant.Now()
+	t.Equal(clocked.StateAtInstant(instant).ToString(), "Open", "StateAtInstant Open")
+	t.Assert(!clocked.AllowAtInstant(instant), "AllowAtInstant false while Open")
+	t.Assert(MonotonicNowMs() >= 0, "monotonic now ms available")
+	clocked.Reset()
+	t.Equal(clocked.StateAtInstant(time.Instant.Now()).ToString(), "Closed", "Reset clears")
+}
+
+@Test
+fun TestCircuitBreakerCoreDirect(t: ^testing.Test) {
+	let core = match CircuitBreakerCore.New(BreakerOptions{
+		failureThreshold: 2
+		openDurationMs: 50
+		halfOpenMaxProbes: 1
+		successThreshold: 1
+	}) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("breaker core New failed: " + e.ToString())
+			return
+		}
+	}
+	var running = core
+	t.Equal(running.StateAt(0).ToString(), "Closed", "core initial")
+	running.RecordFailureAt(1)
+	running.RecordFailureAt(2)
+	t.Equal(running.StateAt(2).ToString(), "Open", "core trips")
+	t.Assert(!running.AllowAt(51), "core blocks before deadline")
+	t.Assert(running.AllowAt(52), "core admits probe at deadline")
+	t.Equal(running.StateAt(52).ToString(), "HalfOpen", "core HalfOpen after AllowAt")
+	running.RecordSuccessAt(53)
+	t.Equal(running.StateAt(53).ToString(), "Closed", "core closes after success")
+	t.Equal(running.Options().failureThreshold, 2, "Options accessor")
+	t.Equal(running.HalfOpenInFlight(), 0, "no probes in flight closed")
+}

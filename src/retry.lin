@@ -1,0 +1,245 @@
+//! Deterministic retry backoff policy with fixed / linear / exponential curves
+//! and FullJitter driven by an injected `std.rand.Rng`.
+//!
+//! All delay math is pure integer arithmetic with saturating clamping and an
+//! explicit exponential shift ceiling (`shift >= 30` caps immediately), so even
+//! `attempt = 1000` with extreme base/cap values never overflows negative.
+
+import std.rand
+
+/// Backoff curve shape.
+pub enum BackoffKind {
+	/// Constant delay equal to `baseDelayMs` (capped by `maxDelayMs`).
+	Fixed
+	/// Linear delay `baseDelayMs * attempt`.
+	Linear
+	/// Exponential delay `baseDelayMs * 2^(attempt - 1)`.
+	Exponential
+}
+
+def BackoffKind: ToString {
+	/// Returns the canonical lowercase strategy name (`"fixed"` / `"linear"` / `"exponential"`).
+	pub fun ToString(self) -> String {
+		match self {
+			.Fixed => "fixed"
+			.Linear => "linear"
+			.Exponential => "exponential"
+		}
+	}
+}
+
+/// Retry policy configuration plus deterministic delay computation.
+///
+/// Field defaults match the finalized D1-3 contract and let future fields stay
+/// source-compatible. `maxAttempts` counts total attempts including the initial
+/// call; `maxElapsedMs` bounds total elapsed time since the first attempt.
+pub struct RetryPolicy {
+	/// Maximum total attempts including the initial call (default `3`, must be `>= 1`).
+	pub maxAttempts: I64 = 3
+	/// First retry delay in milliseconds (default `100`, must be `>= 0`).
+	pub baseDelayMs: I64 = 100
+	/// Hard cap for any single retry delay in milliseconds (default `5000`).
+	pub maxDelayMs: I64 = 5000
+	/// Maximum elapsed budget in milliseconds across all attempts (default `15000`, must be `>= 1`).
+	pub maxElapsedMs: I64 = 15000
+	/// Backoff curve (default `.Exponential`).
+	pub backoff: BackoffKind = .Exponential
+	/// When true, apply FullJitter: uniform delay in `[0, computedDelay]` using the injected RNG.
+	pub jitter: Bool = true
+}
+
+def RetryPolicy {
+	/// Returns the default policy: exponential, 100 ms base, 5 s cap, 15 s elapsed budget,
+	/// 3 total attempts, FullJitter enabled.
+	pub fun Default() -> RetryPolicy {
+		RetryPolicy{}
+	}
+
+	/// Validates all policy fields, returning `.InvalidConfig` on any out-of-range value.
+	pub fun Validate(self) -> Unit ! ResilienceError {
+		if self.maxAttempts < 1 {
+			return .Err(ResilienceError.InvalidConfig("maxAttempts must be >= 1"))
+		}
+		if self.baseDelayMs < 0 {
+			return .Err(ResilienceError.InvalidConfig("baseDelayMs must be >= 0"))
+		}
+		if self.maxDelayMs < self.baseDelayMs {
+			return .Err(ResilienceError.InvalidConfig("maxDelayMs must be >= baseDelayMs"))
+		}
+		if self.maxElapsedMs < 1 {
+			return .Err(ResilienceError.InvalidConfig("maxElapsedMs must be >= 1"))
+		}
+		.Ok(.())
+	}
+
+	/// Validates and builds a policy with explicit fields.
+	pub fun New(backoff: BackoffKind, baseDelayMs: I64, maxDelayMs: I64, maxAttempts: I64, maxElapsedMs: I64, jitter: Bool) -> RetryPolicy ! ResilienceError {
+		let policy = RetryPolicy{
+			maxAttempts: maxAttempts
+			baseDelayMs: baseDelayMs
+			maxDelayMs: maxDelayMs
+			maxElapsedMs: maxElapsedMs
+			backoff: backoff
+			jitter: jitter
+		}
+		try policy.Validate()
+		.Ok(policy)
+	}
+
+	/// Builds and validates a fixed-delay policy (`maxDelayMs = baseDelayMs`, 15 s elapsed budget, no jitter).
+	pub fun Fixed(baseDelayMs: I64, maxAttempts: I64) -> RetryPolicy ! ResilienceError {
+		let policy = RetryPolicy{
+			maxAttempts: maxAttempts
+			baseDelayMs: baseDelayMs
+			maxDelayMs: baseDelayMs
+			maxElapsedMs: 15000
+			backoff: .Fixed
+			jitter: false
+		}
+		try policy.Validate()
+		.Ok(policy)
+	}
+
+	/// Builds and validates a linear-delay policy (`maxDelayMs = baseDelayMs * maxAttempts`, saturating).
+	pub fun Linear(baseDelayMs: I64, maxAttempts: I64) -> RetryPolicy ! ResilienceError {
+		let cap = if baseDelayMs < 0 || maxAttempts < 1 { baseDelayMs } else { SatMulNonNeg(baseDelayMs, maxAttempts) }
+		let policy = RetryPolicy{
+			maxAttempts: maxAttempts
+			baseDelayMs: baseDelayMs
+			maxDelayMs: cap
+			maxElapsedMs: 15000
+			backoff: .Linear
+			jitter: false
+		}
+		try policy.Validate()
+		.Ok(policy)
+	}
+
+	/// Builds and validates an exponential policy with an explicit delay cap (no jitter).
+	pub fun Exponential(baseDelayMs: I64, maxDelayMs: I64, maxAttempts: I64) -> RetryPolicy ! ResilienceError {
+		let policy = RetryPolicy{
+			maxAttempts: maxAttempts
+			baseDelayMs: baseDelayMs
+			maxDelayMs: maxDelayMs
+			maxElapsedMs: 15000
+			backoff: .Exponential
+			jitter: false
+		}
+		try policy.Validate()
+		.Ok(policy)
+	}
+
+	/// Builds and validates an exponential policy with FullJitter enabled.
+	pub fun FullJitter(baseDelayMs: I64, maxDelayMs: I64, maxAttempts: I64, maxElapsedMs: I64) -> RetryPolicy ! ResilienceError {
+		let policy = RetryPolicy{
+			maxAttempts: maxAttempts
+			baseDelayMs: baseDelayMs
+			maxDelayMs: maxDelayMs
+			maxElapsedMs: maxElapsedMs
+			backoff: .Exponential
+			jitter: true
+		}
+		try policy.Validate()
+		.Ok(policy)
+	}
+
+	/// Returns a copy of this policy with jitter enabled/disabled.
+	pub fun WithJitter(self, enabled: Bool) -> RetryPolicy {
+		RetryPolicy{
+			maxAttempts: self.maxAttempts
+			baseDelayMs: self.baseDelayMs
+			maxDelayMs: self.maxDelayMs
+			maxElapsedMs: self.maxElapsedMs
+			backoff: self.backoff
+			jitter: enabled
+		}
+	}
+
+	/// Computes the un-jittered base delay for a 1-based retry attempt, overflow-safe for any attempt.
+	@NoGC
+	pub fun ComputeBaseDelayMs(self, attempt: I64) -> I64 {
+		RawDelayMs(self.backoff, self.baseDelayMs, self.maxDelayMs, attempt)
+	}
+
+	/// Computes the retry delay for 1-based `attempt` (first retry = 1), consuming `rng` only when jitter is enabled.
+	///
+	/// With `jitter = true` this returns a deterministic uniform value in `[0, rawDelay]`
+	/// (AWS FullJitter). `attempt = 1000` is clamped/capped without overflow or negative output.
+	@NoGC
+	pub fun NextDelayMs(self, attempt: I64, var rng: rand.Rng) -> I64 {
+		let raw = self.ComputeBaseDelayMs(attempt)
+		if !self.jitter || raw <= 0 { return raw }
+		let span = raw as U64 + 1 as U64
+		let pick = rng.NextU64() % span
+		pick as I64
+	}
+
+	/// Returns true when another attempt is allowed after `attemptsDone` attempts and `elapsedMs` elapsed.
+	///
+	/// `attemptsDone` must include the initial call; `maxAttempts = 1` therefore means "no retries".
+	pub fun ShouldRetry(self, attemptsDone: I64, elapsedMs: I64) -> Bool {
+		if attemptsDone < 1 { return false }
+		if elapsedMs < 0 { return false }
+		if attemptsDone >= self.maxAttempts { return false }
+		if elapsedMs >= self.maxElapsedMs { return false }
+		true
+	}
+
+	/// Computes a delay bounded by the remaining `maxElapsedMs` budget.
+	///
+	/// `attempt` is the 1-based retry ordinal (1 = first retry). Returns `.None` when
+	/// retries are exhausted (`attempt >= maxAttempts`), elapsed time is already at/over budget,
+	/// or the next delay would exceed the remaining elapsed budget.
+	pub fun NextDelayMsWithin(self, attempt: I64, elapsedMs: I64, var rng: rand.Rng) -> ?I64 {
+		if attempt < 1 || attempt >= self.maxAttempts { return .None }
+		let elapsed = if elapsedMs < 0 { 0 } else { elapsedMs }
+		if elapsed >= self.maxElapsedMs { return .None }
+		let delay = self.NextDelayMs(attempt, var rng)
+		let remaining = self.maxElapsedMs - elapsed
+		if delay > remaining { return .None }
+		.Some(delay)
+	}
+}
+
+/// Pure saturating delay computation for a policy curve.
+@NoGC
+fun RawDelayMs(backoff: BackoffKind, baseDelayMs: I64, maxDelayMs: I64, attempt: I64) -> I64 {
+	let cap = if maxDelayMs < 0 { 0 } else { maxDelayMs }
+	var base = if baseDelayMs < 0 { 0 } else { baseDelayMs }
+	if base > cap {
+		base = cap
+	}
+	let a = if attempt < 1 { 1 } else { attempt }
+	match backoff {
+		.Fixed => base
+		.Linear => {
+			if base == 0 { return 0 }
+			if a > cap / base { return cap }
+			let d = a * base
+			if d > cap {
+				cap
+			} else {
+				d
+			}
+		}
+		.Exponential => {
+			if base == 0 { return 0 }
+			let shift = a - 1
+			// Explicit shift ceiling from the finalized spec: shift >= 30 caps immediately.
+			if shift >= 30 { return cap }
+			var d = base
+			var left = shift
+			for left > 0 && d < cap {
+				if d > cap / 2 { return cap }
+				d = d * 2
+				left -= 1
+			}
+			if d < 0 { return cap }
+			if d > cap {
+				cap
+			} else {
+				d
+			}
+		}
+	}
+}

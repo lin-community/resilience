@@ -1,0 +1,171 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestTokenBucketRefillBurstAndWait(t: ^testing.Test) {
+	let bucket = ExpectOkTokenBucket(t, TokenBucket.New(10.0, 5.0), "bucket")
+	t.Equal(bucket.RatePerSec(), 10.0, "rate getter")
+	t.Equal(bucket.Burst(), 5.0, "burst getter")
+	t.Equal(bucket.TokensAt(1000), 5.0, "bucket starts full on first observation")
+
+	var b = bucket
+	t.Assert(ExpectOkBool(t, b.AllowAt(5.0, 1000), "consume burst 5"), "burst of 5 allowed")
+	t.Assert(!ExpectOkBool(t, b.AllowAt(1.0, 1000), "consume 1 after burst"), "empty bucket rejects")
+	t.Equal(b.TokensAt(1000), 0.0, "tokens zero after burst")
+	t.Equal(ExpectOkWait(t, b.WaitMsAt(1.0, 1000), "wait 1"), 100, "10/s -> 100ms per token")
+	t.Equal(ExpectOkWait(t, b.WaitMsAt(5.0, 1000), "wait 5"), 500, "five tokens wait 500ms")
+	t.Assert(!ExpectOkBool(t, b.AllowAt(1.0, 1099), "consume at 1099"), "99ms refills 0.99 token")
+	t.Equal(ExpectOkWait(t, b.WaitMsAt(1.0, 1099), "wait at 1099"), 1, "1ms remaining after 0.99 token")
+	t.Assert(ExpectOkBool(t, b.AllowAt(1.0, 1100), "consume at 1100"), "100ms refills exactly 1 token")
+	t.Assert(!ExpectOkBool(t, b.AllowAt(1.0, 1100), "consume second at 1100"), "only one token refilled")
+	t.Equal(b.TokensAt(1000000000000), 5.0, "huge elapsed refills to burst cap")
+	t.Assert(ExpectOkBool(t, b.AllowAt(5.0, 1000000000000), "consume full refill"), "refilled bucket allows full burst")
+	t.Assert(!ExpectOkBool(t, b.AllowAt(1.0, 1000000000000), "consume after full refill"), "fully drained again")
+
+	// Fractional token accumulation.
+	let frac = ExpectOkTokenBucket(t, TokenBucket.New(3.0, 5.0), "fractional")
+	var f = frac
+	t.Assert(ExpectOkBool(t, f.AllowAt(5.0, 0), "frac drain"), "drain fractional bucket")
+	t.Assert(!ExpectOkBool(t, f.AllowAt(1.0, 333), "frac at 333ms"), "0.999 token is not enough")
+	t.Assert(ExpectOkBool(t, f.AllowAt(1.0, 334), "frac at 334ms"), "1.002 tokens accumulates one token")
+
+	// ResetAt restores full bucket at the new deterministic timestamp.
+	f.ResetAt(5000)
+	t.Equal(f.TokensAt(5000), 5.0, "ResetAt refills full")
+	t.Assert(ExpectOkBool(t, f.AllowAt(5.0, 5000), "drain reset bucket"), "reset bucket allows burst")
+}
+
+@Test
+fun TestSlidingWindowDualWindowGolden(t: ^testing.Test) {
+	let win = ExpectOkSlidingWindow(t, SlidingWindow.New(2, 100), "window")
+	t.Equal(win.Limit(), 2, "limit getter")
+	t.Equal(win.WindowMs(), 100, "window getter")
+	var w = win
+	t.Assert(w.AllowAt(0), "allow at 0")
+	t.Assert(w.AllowAt(50), "allow at 50")
+	t.Assert(!w.AllowAt(99), "deny at 99 (current count 2)")
+	t.Equal(w.UsedAt(99), 2, "UsedAt 2 at 99")
+	// At t=100 window advances: previous=2, current=0, elapsed=0 => weighted estimate 2 -> deny.
+	t.Assert(!w.AllowAt(100), "deny at new window start because previous weight is full")
+	// At t=149: elapsed=49, remaining=51, weighted=2*51/100=1 -> estimate 1 < 2 -> allow.
+	t.Assert(w.AllowAt(149), "allow at 149 after linear decay to 1")
+	t.Equal(w.UsedAt(149), 2, "UsedAt after allow = current1 + weight1")
+	// At t=150: elapsed=50, weighted=2*50/100=1, current1 => estimate 2 -> deny.
+	t.Assert(!w.AllowAt(150), "deny at 150 (estimate 2)")
+	// At t=199: elapsed=99, remaining=1, weighted=2*1/100=0, current1 => estimate 1 -> allow.
+	t.Assert(w.AllowAt(199), "allow at 199 after previous decayed to 0")
+	t.Assert(!w.AllowAt(199), "deny second at 199 (current 2)")
+	t.Equal(w.UsedAt(199), 2, "UsedAt 2 at 199")
+
+	// Forward jump of >=2 windows discards stale counts.
+	let jump = ExpectOkSlidingWindow(t, SlidingWindow.New(3, 100), "jump")
+	var j = jump
+	t.Assert(j.AllowAt(0), "jump allow 0")
+	t.Assert(j.AllowAt(10), "jump allow 10")
+	t.Assert(j.AllowAt(20), "jump allow 20")
+	t.Assert(!j.AllowAt(50), "jump deny 50")
+	t.Assert(j.AllowAt(300), "jump allow after 3-window skip")
+	t.Equal(j.UsedAt(300), 1, "stale counts discarded on multi-window jump")
+
+	// Dual-window approximation decay sequence with limit 3.
+	let approx = ExpectOkSlidingWindow(t, SlidingWindow.New(3, 100), "approx")
+	var a = approx
+	t.Assert(a.AllowAt(0), "approx allow 0")
+	t.Assert(a.AllowAt(50), "approx allow 50")
+	t.Assert(a.AllowAt(75), "approx allow 75")
+	t.Assert(!a.AllowAt(99), "approx deny 99")
+	t.Assert(!a.AllowAt(100), "approx deny 100 at full previous weight")
+	t.Assert(a.AllowAt(133), "approx allow 133 (weight 2 < limit 3)")
+	t.Assert(a.AllowAt(134), "approx allow 134 (weight 1 + current 1 = 2 < 3)")
+	t.Assert(!a.AllowAt(150), "approx deny 150 (weight 1 + current 2 = 3)")
+	t.Assert(a.AllowAt(199), "approx allow 199 (weight 0 + current 2 = 2 < 3)")
+	t.Equal(a.UsedAt(199), 3, "approx UsedAt 3 at 199")
+}
+
+@Test
+fun TestKeyedLimiterAndBoundedKeys(t: ^testing.Test) {
+	let kl = ExpectOkKeyed(t, KeyedLimiter.New(2, 100, 4), "keyed window")
+	t.Assert(kl.AllowAt("a", 0), "key a first")
+	t.Assert(kl.AllowAt("a", 0), "key a second")
+	t.Assert(!kl.AllowAt("a", 0), "key a exhausted")
+	t.Assert(kl.AllowAt("b", 0), "key b independent")
+	t.Equal(kl.KeyCount(), 2, "two keys tracked")
+	// Expiry is 2 * windowMs = 200; key a last seen at 0 expires at 200.
+	t.Assert(kl.AllowAt("a", 200), "key a after idle expiry is fresh")
+	t.Equal(kl.Expirations(), 1, "expiration counter increments")
+	t.Assert(kl.AllowAt("a", 200), "fresh key second request")
+	t.Assert(!kl.AllowAt("a", 200), "fresh key exhausted after limit")
+
+	// Hard maxKeys cap + forged unique keys at a fixed timestamp (no TTL escape).
+	let bounded = ExpectOkKeyed(t, KeyedLimiter.New(2, 100, 4), "bounded keyed")
+	var i: I64 = 0
+	var maxObserved: I64 = 0
+	for i < 1004 {
+		let key = "forged-" + i.ToString()
+		t.Assert(bounded.AllowAt(key, 0), "forged key allowed")
+		let len = bounded.KeyCount()
+		if len > maxObserved {
+			maxObserved = len
+		}
+		t.Assert(len <= 4, "key count never exceeds maxKeys")
+		i += 1
+	}
+	t.Equal(maxObserved, 4, "key count reaches maxKeys cap")
+	t.Equal(bounded.KeyCount(), 4, "stays at maxKeys after 1004 unique keys")
+	t.Equal(bounded.Evictions(), 1000, "1000 oldest evictions for maxKeys+1000 keys")
+	t.Equal(bounded.PruneAt(200), 4, "PruneAt removes all idle-expired keys (2 * windowMs)")
+	t.Equal(bounded.KeyCount(), 0, "all keys pruned")
+	t.Equal(bounded.Expirations(), 4, "expiration counter tracks prune")
+
+	// Keyed sliding semantics are per-key independent.
+	let sw = ExpectOkKeyed(t, KeyedLimiter.New(2, 100, 3), "keyed per-key")
+	t.Assert(sw.AllowAt("x", 0), "sw x first")
+	t.Assert(sw.AllowAt("x", 10), "sw x second")
+	t.Assert(!sw.AllowAt("x", 20), "sw x denied")
+	t.Assert(sw.AllowAt("y", 20), "sw y independent")
+	// x's previous window at t=100 has count 2: weighted 2 at start -> deny at 100, allow at 100 after decay? 2*? at 100 full prev=2 deny; at 100? next check at t=100 deny; at t=150 weight=2*50/100=1<2 allow.
+	t.Assert(!sw.AllowAt("x", 100), "x denied at new window start")
+	t.Assert(sw.AllowAt("x", 150), "x allowed after previous weight decays below limit")
+
+	let cleared = ExpectOkKeyed(t, KeyedLimiter.New(1, 100, 2), "clear")
+	t.Assert(cleared.AllowAt("k", 0), "clear key allowed")
+	t.Equal(cleared.KeyCount(), 1, "clear key count")
+	cleared.Clear()
+	t.Equal(cleared.KeyCount(), 0, "Clear removes all keys")
+}
+
+@Test
+fun TestBulkheadBasic(t: ^testing.Test) {
+	let bh = match Bulkhead.New(2) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Bulkhead.New(2) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(bh.Capacity(), 2, "capacity getter")
+	t.Equal(bh.Available(), 2, "initially 2 available")
+	t.Equal(bh.InUse(), 0, "initially 0 in use")
+	t.Assert(bh.TryAcquire(), "acquire 1")
+	t.Assert(bh.TryAcquire(), "acquire 2")
+	t.Assert(!bh.TryAcquire(), "third non-blocking acquire fails")
+	t.Equal(bh.InUse(), 2, "2 in use")
+	t.Equal(bh.Available(), 0, "0 available")
+	bh.Release()
+	t.Equal(bh.InUse(), 1, "release lowers in-use")
+	t.Assert(bh.AcquireTimeoutMs(0), "immediate acquire succeeds when free")
+	t.Equal(bh.InUse(), 2, "back to full")
+	t.Assert(!bh.AcquireTimeoutMs(5), "timeout returns false while full")
+	bh.Release()
+	bh.Release()
+	t.Equal(bh.Available(), 2, "all released")
+	// Extra release cannot inflate permits beyond maxConcurrent.
+	bh.Release()
+	t.Equal(bh.Available(), 2, "extra release stays capped")
+	t.Assert(bh.TryAcquire(), "still acquire 1")
+	t.Assert(bh.TryAcquire(), "still acquire 2")
+	t.Assert(!bh.TryAcquire(), "still bounded to maxConcurrent")
+	bh.Release()
+	bh.Release()
+}
