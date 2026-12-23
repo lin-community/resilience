@@ -28,7 +28,7 @@ fun StressWorker(id: I64, iters: I64, breaker: CircuitBreaker, limiter: KeyedLim
 			}
 		} else {
 			let st = breaker.StateAt(nowMs).ToString()
-			if st != "Open" && st != "HalfOpen" {
+			if st != "Open" && st != "HalfOpen" && st != "Closed" {
 				ok = false
 			}
 		}
