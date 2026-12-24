@@ -2,9 +2,10 @@
 //!
 //! Public contract: `Bulkhead.New(maxConcurrent: I64) ! ResilienceError`,
 //! `TryAcquire() -> Bool`, `AcquireTimeoutMs(timeoutMs: I64) -> Bool`, `Release()`.
-//! `TryAcquire` is deterministic. `AcquireTimeoutMs` polls with a monotonic
-//! deadline (`time.Instant`) and yields briefly between attempts. Exactly
-//! `maxConcurrent` permits exist; extra `Release()` calls are ignored at capacity.
+//! `TryAcquire` is deterministic. `AcquireTimeoutMs` blocks on
+//! `Channel.RecvTimeoutMs` with a monotonic deadline (`time.Instant`) and zero
+//! polling. Exactly `maxConcurrent` permits exist; extra `Release()` calls are
+//! ignored at capacity.
 
 import std.time
 
@@ -68,7 +69,7 @@ def Bulkhead {
 		}
 	}
 
-	/// Acquires a permit, waiting up to `timeoutMs` milliseconds.
+	/// Acquires a permit, blocking up to `timeoutMs` milliseconds.
 	///
 	/// `timeoutMs <= 0` performs only one non-blocking attempt. Returns false on
 	/// timeout or if the channel is unexpectedly closed.
@@ -80,15 +81,18 @@ def Bulkhead {
 			.Empty => {}
 		}
 		if timeoutMs <= 0 { return false }
+		// Cap each RecvTimeoutMs wait below I64 nanosecond overflow (~292 years).
+		let maxChunkMs: I64 = 86_400_000
 		let start = time.Instant.Now()
 		for true {
-			match permits.TryRecv() {
+			let remaining = timeoutMs - start.Elapsed().AsMillis()
+			if remaining <= 0 { return false }
+			let waitMs = if remaining > maxChunkMs { maxChunkMs } else { remaining }
+			match permits.RecvTimeoutMs(waitMs) {
 				.Ok(_) => return true
 				.Closed => return false
 				.Empty => {}
 			}
-			if start.Elapsed().AsMillis() >= timeoutMs { return false }
-			time.SleepMillis(1)
 		}
 		false
 	}

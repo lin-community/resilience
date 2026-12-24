@@ -1,6 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
 import std.testing
+import std.time
 
 @Test
 fun TestTokenBucketRefillBurstAndWait(t: ^testing.Test) {
@@ -156,7 +157,12 @@ fun TestBulkheadBasic(t: ^testing.Test) {
 	t.Equal(bh.InUse(), 1, "release lowers in-use")
 	t.Assert(bh.AcquireTimeoutMs(0), "immediate acquire succeeds when free")
 	t.Equal(bh.InUse(), 2, "back to full")
+	t.Assert(!bh.AcquireTimeoutMs(0), "zero timeout returns false while full")
+	t.Assert(!bh.AcquireTimeoutMs(-10), "negative timeout returns false while full")
 	t.Assert(!bh.AcquireTimeoutMs(5), "timeout returns false while full")
+	bh.Release()
+	t.Assert(bh.AcquireTimeoutMs(-5), "negative timeout still performs one non-blocking try")
+	t.Equal(bh.InUse(), 2, "back to full after negative timeout acquire")
 	bh.Release()
 	bh.Release()
 	t.Equal(bh.Available(), 2, "all released")
@@ -168,4 +174,32 @@ fun TestBulkheadBasic(t: ^testing.Test) {
 	t.Assert(!bh.TryAcquire(), "still bounded to maxConcurrent")
 	bh.Release()
 	bh.Release()
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun ReleaseAfterDelay(bh: Bulkhead, delayMs: I64) {
+	time.SleepMillis(delayMs)
+	bh.Release()
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestBulkheadAcquireTimeoutMsWakesOnRelease(t: ^testing.Test) {
+	let bh = match Bulkhead.New(1) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Bulkhead.New(1) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(bh.TryAcquire(), "take sole permit")
+	let releaser = spawn ReleaseAfterDelay(bh, 15)
+	let start = time.Instant.Now()
+	t.Assert(bh.AcquireTimeoutMs(500), "AcquireTimeoutMs wakes on release before timeout")
+	let elapsedMs = start.Elapsed().AsMillis()
+	releaser.Join()
+	t.Assert(elapsedMs < 400, "woke up well before 500ms timeout")
+	t.Equal(bh.InUse(), 1, "caller holds re-acquired permit")
+	bh.Release()
+	t.Equal(bh.Available(), 1, "permit released cleanly")
 }
