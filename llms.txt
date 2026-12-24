@@ -1,0 +1,108 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Three-state circuit breaker (`Closed` / `Open` / `HalfOpen`).
+- `pub enum BreakerState { Closed Open HalfOpen }` — Effective breaker state.
+- `pub fun BreakerState.ToString(self) -> String` — Returns `"Closed"` / `"Open"` / `"HalfOpen"`.
+- `pub struct BreakerOptions { pub failureThreshold: I64 pub openDurationMs: I64 pub halfOpenMaxProbes: I64 pub successThreshold: I64 }` — Circuit breaker configuration with defaults for forward-compatible literals.
+- `pub fun BreakerOptions.Default() -> BreakerOptions` — Returns the default breaker options (`5` failures, `30 s` open, `2` probes, `2` successes).
+- `pub fun BreakerOptions.Validate(self) -> Result[Unit,ResilienceError]` — Validates every breaker threshold, returning `.InvalidConfig` when out of range.
+- `pub struct CircuitBreakerCore { /* private fields */ }` — Deterministic single-threaded breaker state machine driven by explicit `nowMs`.
+- `pub fun CircuitBreakerCore.New(opts: BreakerOptions) -> Result[CircuitBreakerCore,ResilienceError]` — Validates `opts` and returns a fresh `Closed` breaker core.
+- `pub fun CircuitBreakerCore.StateAt(var self, nowMs: I64) -> BreakerState` — Effective state at `nowMs`; lazily advances `Open` to `HalfOpen` once `openDurationMs` elapsed.
+- `pub fun CircuitBreakerCore.AllowAt(var self, nowMs: I64) -> Bool` — Returns true when a call may proceed at `nowMs`.
+- `pub fun CircuitBreakerCore.RecordSuccessAt(var self, nowMs: I64) -> Unit` — Records a successful call outcome at `nowMs`.
+- `pub fun CircuitBreakerCore.RecordFailureAt(var self, nowMs: I64) -> Unit` — Records a failed call outcome at `nowMs`.
+- `pub fun CircuitBreakerCore.ConsecutiveFailures(self) -> I64` — Returns consecutive failures observed in `Closed`.
+- `pub fun CircuitBreakerCore.HalfOpenInFlight(self) -> I64` — Returns currently in-flight probe permits in `HalfOpen` (always `0` outside `HalfOpen`).
+- `pub fun CircuitBreakerCore.HalfOpenSuccesses(self) -> I64` — Returns accumulated consecutive successes in the current `HalfOpen` phase.
+- `pub fun CircuitBreakerCore.Options(self) -> BreakerOptions` — Returns the immutable options this core was built with.
+- `pub fun CircuitBreakerCore.Reset(var self)` — Resets the breaker to a fresh `Closed` state.
+- `pub struct CircuitBreaker { /* private fields */ }` — Deterministic single-threaded breaker state machine driven by explicit `nowMs`.
+- `pub fun MonotonicNowMs() -> I64` — Monotonic millisecond clock used by default no-arg entry points.
+- `pub fun CircuitBreaker.New(opts: BreakerOptions) -> Result[CircuitBreaker,ResilienceError]` — Validates `opts` and builds a fresh concurrency-safe breaker.
+- `pub fun CircuitBreaker.Default() -> CircuitBreaker` — Builds a breaker with default options (`5` failures / `30 s` open / `2` probes / `2` successes).
+- `pub fun CircuitBreaker.StateAt(self, nowMs: I64) -> BreakerState` — Effective state at deterministic `nowMs`.
+- `pub fun CircuitBreaker.AllowAt(self, nowMs: I64) -> Bool` — Determines whether a call may proceed at deterministic `nowMs`.
+- `pub fun CircuitBreaker.RecordSuccessAt(self, nowMs: I64)` — Records a success at deterministic `nowMs`.
+- `pub fun CircuitBreaker.RecordFailureAt(self, nowMs: I64)` — Records a failure at deterministic `nowMs`.
+- `pub fun CircuitBreaker.StateAtInstant(self, instant: time.Instant) -> BreakerState` — Effective state at a `time.Instant` relative to the breaker's creation instant.
+- `pub fun CircuitBreaker.AllowAtInstant(self, instant: time.Instant) -> Bool` — Determines whether a call may proceed at a `time.Instant`.
+- `pub fun CircuitBreaker.RecordSuccessAtInstant(self, instant: time.Instant)` — Records a success at a `time.Instant`.
+- `pub fun CircuitBreaker.RecordFailureAtInstant(self, instant: time.Instant)` — Records a failure at a `time.Instant`.
+- `pub fun CircuitBreaker.RecordSuccess(self)` — Records a success at the current monotonic clock (`time.NowNanos() / 1_000_000`).
+- `pub fun CircuitBreaker.RecordFailure(self)` — Records a failure at the current monotonic clock.
+- `pub fun CircuitBreaker.Allow(self) -> Bool` — Determines whether a call may proceed at the current monotonic clock.
+- `pub fun CircuitBreaker.State(self) -> BreakerState` — Effective state at the current monotonic clock.
+- `pub fun CircuitBreaker.Reset(self)` — Resets the breaker to `Closed` and clears all counters.
+- `pub struct Bulkhead { /* private fields */ }` — Concurrency-safe bounded bulkhead (permit semaphore).
+- `pub fun Bulkhead.New(maxConcurrent: I64) -> Result[Bulkhead,ResilienceError]` — Validates `maxConcurrent >= 1` and builds a bulkhead with that many permits.
+- `pub fun Bulkhead.Capacity(self) -> I64` — Returns the configured maximum concurrency.
+- `pub fun Bulkhead.Available(self) -> I64` — Returns currently free permits (best-effort snapshot; `<= maxConcurrent`).
+- `pub fun Bulkhead.InUse(self) -> I64` — Returns currently held permits (best-effort snapshot; `0..maxConcurrent`).
+- `pub fun Bulkhead.TryAcquire(self) -> Bool` — Non-blocking permit acquisition; returns true if a permit was taken.
+- `pub fun Bulkhead.AcquireTimeoutMs(self, timeoutMs: I64) -> Bool` — Acquires a permit, waiting up to `timeoutMs` milliseconds.
+- `pub fun Bulkhead.Release(self)` — Releases one permit back to the pool (extra releases are safely ignored at capacity).
+- `pub enum ResilienceErrorKind { InvalidConfig LimitExceeded CircuitOpen BulkheadFull Timeout }` — Classification of failures returned by `resilience` APIs.
+- `pub fun ResilienceErrorKind.ToString(self) -> String` — Returns the canonical kind name.
+- `pub struct ResilienceError { pub kind: ResilienceErrorKind pub message: String }` — Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+- `pub fun ResilienceError.New(kind: ResilienceErrorKind, message: String) -> ResilienceError` — Creates an error with an explicit `kind` and `message`.
+- `pub fun ResilienceError.InvalidConfig(message: String) -> ResilienceError` — Creates a `.InvalidConfig` error.
+- `pub fun ResilienceError.LimitExceeded(message: String) -> ResilienceError` — Creates a `.LimitExceeded` error.
+- `pub fun ResilienceError.CircuitOpen(message: String) -> ResilienceError` — Creates a `.CircuitOpen` error.
+- `pub fun ResilienceError.BulkheadFull(message: String) -> ResilienceError` — Creates a `.BulkheadFull` error.
+- `pub fun ResilienceError.Timeout(message: String) -> ResilienceError` — Creates a `.Timeout` error.
+- `pub fun ResilienceError.Kind(self) -> ResilienceErrorKind` — Returns the structured error kind.
+- `pub fun ResilienceError.ToString(self) -> String` — Formats as `"resilience: <Kind>: <message>"`, omitting the trailing message when empty.
+- `pub struct KeyedLimiter { /* private fields */ }` — Concurrency-safe bounded multi-key rate limiter.
+- `pub fun KeyedLimiter.New(limit: I64, windowMs: I64, maxKeys: I64) -> Result[KeyedLimiter,ResilienceError]` — Validates `limit >= 1`, `windowMs >= 1`, `maxKeys >= 1` and builds an empty locked limiter.
+- `pub fun KeyedLimiter.AllowAt(self, key: String, nowMs: I64) -> Bool` — Attempts to admit one request for `key` at `nowMs`.
+- `pub fun KeyedLimiter.KeyCount(self) -> I64` — Returns the number of keys currently tracked (always `<= maxKeys`).
+- `pub fun KeyedLimiter.Evictions(self) -> I64` — Returns the total number of capacity-driven key evictions so far.
+- `pub fun KeyedLimiter.Expirations(self) -> I64` — Returns the total number of idle-expired key removals so far.
+- `pub fun KeyedLimiter.PruneAt(self, nowMs: I64) -> I64` — Lazily removes all keys idle for at least `2 * windowMs` and returns how many were removed.
+- `pub fun KeyedLimiter.Clear(self)` — Removes every tracked key (resets counters too).
+- `pub enum BackoffKind { Fixed Linear Exponential }` — Backoff curve shape.
+- `pub fun BackoffKind.ToString(self) -> String` — Returns the canonical lowercase strategy name (`"fixed"` / `"linear"` / `"exponential"`).
+- `pub struct RetryPolicy { pub maxAttempts: I64 pub baseDelayMs: I64 pub maxDelayMs: I64 pub maxElapsedMs: I64 pub backoff: BackoffKind pub jitter: Bool }` — Retry policy configuration plus deterministic delay computation.
+- `pub fun RetryPolicy.Default() -> RetryPolicy` — Returns the default policy: exponential, 100 ms base, 5 s cap, 15 s elapsed budget,
+- `pub fun RetryPolicy.Validate(self) -> Result[Unit,ResilienceError]` — Validates all policy fields, returning `.InvalidConfig` on any out-of-range value.
+- `pub fun RetryPolicy.New(backoff: BackoffKind, baseDelayMs: I64, maxDelayMs: I64, maxAttempts: I64, maxElapsedMs: I64, jitter: Bool) -> Result[RetryPolicy,ResilienceError]` — Validates and builds a policy with explicit fields.
+- `pub fun RetryPolicy.Fixed(baseDelayMs: I64, maxAttempts: I64) -> Result[RetryPolicy,ResilienceError]` — Builds and validates a fixed-delay policy (`maxDelayMs = baseDelayMs`, 15 s elapsed budget, no jitter).
+- `pub fun RetryPolicy.Linear(baseDelayMs: I64, maxAttempts: I64) -> Result[RetryPolicy,ResilienceError]` — Builds and validates a linear-delay policy (`maxDelayMs = baseDelayMs * maxAttempts`, saturating).
+- `pub fun RetryPolicy.Exponential(baseDelayMs: I64, maxDelayMs: I64, maxAttempts: I64) -> Result[RetryPolicy,ResilienceError]` — Builds and validates an exponential policy with an explicit delay cap (no jitter).
+- `pub fun RetryPolicy.FullJitter(baseDelayMs: I64, maxDelayMs: I64, maxAttempts: I64, maxElapsedMs: I64) -> Result[RetryPolicy,ResilienceError]` — Builds and validates an exponential policy with FullJitter enabled.
+- `pub fun RetryPolicy.WithJitter(self, enabled: Bool) -> RetryPolicy` — Returns a copy of this policy with jitter enabled/disabled.
+- `pub fun RetryPolicy.ComputeBaseDelayMs(self, attempt: I64) -> I64` — Computes the un-jittered base delay for a 1-based retry attempt, overflow-safe for any attempt.
+- `pub fun RetryPolicy.NextDelayMs(self, attempt: I64, var rng: rand.Rng) -> I64` — Computes the retry delay for 1-based `attempt` (first retry = 1), consuming `rng` only when jitter is enabled.
+- `pub fun RetryPolicy.ShouldRetry(self, attemptsDone: I64, elapsedMs: I64) -> Bool` — Returns true when another attempt is allowed after `attemptsDone` attempts and `elapsedMs` elapsed.
+- `pub fun RetryPolicy.NextDelayMsWithin(self, attempt: I64, elapsedMs: I64, var rng: rand.Rng) -> Option[I64]` — Computes a delay bounded by the remaining `maxElapsedMs` budget.
+- `pub struct SlidingWindow { /* private fields */ }` — Single-key dual-window sliding limiter driven by explicit `nowMs`.
+- `pub fun SlidingWindow.New(limit: I64, windowMs: I64) -> Result[SlidingWindow,ResilienceError]` — Validates `limit >= 1` and `windowMs >= 1`, returning an empty limiter.
+- `pub fun SlidingWindow.Limit(self) -> I64` — Returns the configured per-window request limit.
+- `pub fun SlidingWindow.WindowMs(self) -> I64` — Returns the configured window duration in milliseconds.
+- `pub fun SlidingWindow.AllowAt(var self, nowMs: I64) -> Bool` — Attempts to admit one request at `nowMs`.
+- `pub fun SlidingWindow.UsedAt(self, nowMs: I64) -> I64` — Returns the weighted estimated count at `nowMs` without mutating state.
+- `pub fun SlidingWindow.ResetAt(var self, nowMs: I64)` — Resets the window to empty and seeds the clock at `nowMs`.
+- `pub struct TokenBucket { /* private fields */ }` — Single-key token bucket driven by explicit `nowMs`.
+- `pub fun TokenBucket.New(ratePerSec: F64, burst: F64) -> Result[TokenBucket,ResilienceError]` — Validates `ratePerSec > 0` (finite) and `burst >= 1` (finite), returning a fresh full bucket.
+- `pub fun TokenBucket.RatePerSec(self) -> F64` — Returns the configured refill rate in tokens per second.
+- `pub fun TokenBucket.Burst(self) -> F64` — Returns the configured burst capacity.
+- `pub fun TokenBucket.AllowAt(var self, cost: F64, nowMs: I64) -> Result[Bool,ResilienceError]` — Attempts to consume `cost` tokens at `nowMs`.
+- `pub fun TokenBucket.WaitMsAt(self, cost: F64, nowMs: I64) -> Result[I64,ResilienceError]` — Returns milliseconds until `cost` tokens would be available at `nowMs` (`0` if immediately affordable).
+- `pub fun TokenBucket.TokensAt(self, nowMs: I64) -> F64` — Returns whole/fractional tokens available at `nowMs` without mutating the bucket.
+- `pub fun TokenBucket.ResetAt(var self, nowMs: I64)` — Seeds the bucket full at `nowMs` (idempotent reset of tokens and clock).
+
