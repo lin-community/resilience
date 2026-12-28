@@ -65,7 +65,9 @@ def SlidingWindow {
 	pub fun AllowAt(var self, nowMs: I64) -> Bool {
 		let eff = self.EffectiveNow(nowMs)
 		self.AdvanceWindow(eff)
-		if self.EstimatedCount(eff) >= self.limit { return false }
+		if self.EstimatedCount(eff) >= self.limit {
+			return false
+		}
 		self.currentCount += 1
 		true
 	}
@@ -103,7 +105,9 @@ def SlidingWindow {
 
 	fun AdvanceWindow(var self, nowMs: I64) {
 		let elapsed = ElapsedMsSince(nowMs, self.currentStartMs)
-		if elapsed < self.windowMs { return }
+		if elapsed < self.windowMs {
+			return
+		}
 		let windows = elapsed / self.windowMs
 		if windows >= 2 {
 			self.previousCount = 0
@@ -119,7 +123,9 @@ def SlidingWindow {
 	@NoGC
 	fun EstimatedCount(self, nowMs: I64) -> I64 {
 		let elapsed = ElapsedMsSince(nowMs, self.currentStartMs)
-		if elapsed >= self.windowMs { return 0 }
+		if elapsed >= self.windowMs {
+			return 0
+		}
 		let remaining = self.windowMs - elapsed
 		let weighted = SatMulNonNeg(self.previousCount, remaining) / self.windowMs
 		SatAddNonNeg(self.currentCount, weighted)

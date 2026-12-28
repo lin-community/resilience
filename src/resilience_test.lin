@@ -94,7 +94,11 @@ fun TestErrorFormatting(t: ^testing.Test) {
 	t.Equal(ResilienceError.CircuitOpen("z").ToString(), "resilience: CircuitOpen: z", "CircuitOpen helper")
 	t.Equal(ResilienceError.BulkheadFull("b").ToString(), "resilience: BulkheadFull: b", "BulkheadFull helper")
 	t.Equal(ResilienceError.Timeout("t").ToString(), "resilience: Timeout: t", "Timeout helper")
-	t.Equal(ResilienceError.New(.LimitExceeded, "").ToString(), "resilience: LimitExceeded", "empty message omits colon")
+	t.Equal(
+		ResilienceError.New(.LimitExceeded, "").ToString(),
+		"resilience: LimitExceeded",
+		"empty message omits colon",
+	)
 	t.Equal(ResilienceErrorKind.InvalidConfig.ToString(), "InvalidConfig", "kind InvalidConfig")
 	t.Equal(ResilienceErrorKind.LimitExceeded.ToString(), "LimitExceeded", "kind LimitExceeded")
 	t.Equal(ResilienceErrorKind.CircuitOpen.ToString(), "CircuitOpen", "kind CircuitOpen")
@@ -305,7 +309,11 @@ fun TestCircuitBreakerTransitionGraph(t: ^testing.Test) {
 	t.Equal(simple.StateAt(5).ToString(), "Open", "failureThreshold 1 opens immediately")
 
 	// time.Instant relative convenience + monotonic no-arg entry points.
-	let clocked = ExpectOkBreaker(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 60000 }), "clocked")
+	let clocked = ExpectOkBreaker(
+		t,
+		CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 60000 }),
+		"clocked",
+	)
 	t.Assert(clocked.Allow(), "Allow() on fresh breaker")
 	clocked.RecordSuccess()
 	t.Equal(clocked.State().ToString(), "Closed", "State() after success Closed")

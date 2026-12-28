@@ -81,7 +81,9 @@ def ResilienceError: ToString {
 	/// Formats as `"resilience: <Kind>: <message>"`, omitting the trailing message when empty.
 	pub fun ToString(self) -> String {
 		let head = "resilience: " + self.kind.ToString()
-		if self.message.Len() == 0 { return head }
+		if self.message.Len() == 0 {
+			return head
+		}
 		head + ": " + self.message
 	}
 }

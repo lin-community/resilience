@@ -8,7 +8,12 @@ fun TestInvalidConfigMatrix(t: ^testing.Test) {
 	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ maxAttempts: 0 }), .InvalidConfig, "maxAttempts 0")
 	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ maxAttempts: -1 }), .InvalidConfig, "maxAttempts -1")
 	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ baseDelayMs: -1 }), .InvalidConfig, "baseDelayMs -1")
-	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ baseDelayMs: 100; maxDelayMs: 99 }), .InvalidConfig, "maxDelay < base")
+	ExpectErrKind(
+		t,
+		RetryPolicy.Validate(RetryPolicy{ baseDelayMs: 100; maxDelayMs: 99 }),
+		.InvalidConfig,
+		"maxDelay < base",
+	)
 	ExpectErrKind(t, RetryPolicy.Validate(RetryPolicy{ maxElapsedMs: 0 }), .InvalidConfig, "maxElapsedMs 0")
 	ExpectErrKind(t, RetryPolicy.Fixed(100, 0), .InvalidConfig, "Fixed maxAttempts 0")
 	ExpectErrKind(t, RetryPolicy.Fixed(-1, 3), .InvalidConfig, "Fixed base -1")
@@ -20,8 +25,18 @@ fun TestInvalidConfigMatrix(t: ^testing.Test) {
 	ExpectErrKind(t, BreakerOptions{ openDurationMs: 0 }.Validate(), .InvalidConfig, "openDurationMs 0")
 	ExpectErrKind(t, BreakerOptions{ halfOpenMaxProbes: 0 }.Validate(), .InvalidConfig, "halfOpenMaxProbes 0")
 	ExpectErrKind(t, BreakerOptions{ successThreshold: 0 }.Validate(), .InvalidConfig, "successThreshold 0")
-	ExpectErrKind(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 0 }), .InvalidConfig, "CircuitBreaker.New bad")
-	ExpectErrKind(t, CircuitBreakerCore.New(BreakerOptions{ openDurationMs: -5 }), .InvalidConfig, "CircuitBreakerCore.New bad")
+	ExpectErrKind(
+		t,
+		CircuitBreaker.New(BreakerOptions{ failureThreshold: 0 }),
+		.InvalidConfig,
+		"CircuitBreaker.New bad",
+	)
+	ExpectErrKind(
+		t,
+		CircuitBreakerCore.New(BreakerOptions{ openDurationMs: -5 }),
+		.InvalidConfig,
+		"CircuitBreakerCore.New bad",
+	)
 
 	let nan = 0.0 / 0.0
 	let posInf = 1.0 / 0.0
@@ -79,7 +94,10 @@ fun TestAdversarialCostAndClockRollback(t: ^testing.Test) {
 	let extreme = ExpectOkTokenBucket(t, TokenBucket.New(1.0, 2.0), "extreme bucket")
 	var ex = extreme
 	t.Assert(ExpectOkBool(t, ex.AllowAt(2.0, 0), "drain at zero"), "drain at 0")
-	t.Assert(!ExpectOkBool(t, ex.AllowAt(1.0, -9223372036854775807), "rollback far behind denies"), "rollback denies refill")
+	t.Assert(
+		!ExpectOkBool(t, ex.AllowAt(1.0, -9223372036854775807), "rollback far behind denies"),
+		"rollback denies refill",
+	)
 	t.Assert(ex.TokensAt(9223372036854775807) == 2.0, "huge elapsed refills to cap safely")
 	t.Assert(ExpectOkBool(t, ex.AllowAt(2.0, 9223372036854775807), "drain at max"), "drain at I64_MAX")
 	t.Assert(ex.TokensAt(9223372036854775807) == 0.0, "no time left at I64_MAX after drain")
@@ -103,12 +121,20 @@ fun TestAdversarialCostAndClockRollback(t: ^testing.Test) {
 	t.Assert(we.AllowAt(-9223372036854775807), "window drain 2 at min")
 	t.Assert(we.AllowAt(9223372036854775807), "extreme elapsed expires safely")
 
-	let cb = ExpectOkBreaker(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 100 }), "adv breaker")
+	let cb = ExpectOkBreaker(
+		t,
+		CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 100 }),
+		"adv breaker",
+	)
 	cb.RecordFailureAt(0)
 	t.Assert(!cb.AllowAt(-1000), "breaker rollback does not expire")
 	t.Equal(cb.StateAt(-1000).ToString(), "Open", "breaker rollback stays Open")
 	t.Equal(cb.StateAt(9223372036854775807).ToString(), "HalfOpen", "breaker extreme future expires safely")
-	let cbMin = ExpectOkBreaker(t, CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 100 }), "min breaker")
+	let cbMin = ExpectOkBreaker(
+		t,
+		CircuitBreaker.New(BreakerOptions{ failureThreshold: 1; openDurationMs: 100 }),
+		"min breaker",
+	)
 	cbMin.RecordFailureAt(-9223372036854775807)
 	t.Equal(cbMin.StateAt(0).ToString(), "HalfOpen", "opened at I64_MIN+1 expires safely at 0")
 

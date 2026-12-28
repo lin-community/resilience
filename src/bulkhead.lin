@@ -49,8 +49,12 @@ def Bulkhead {
 		let st = self.state
 		let n = (*st).permits.Len()
 		let cap = (*st).maxConcurrent
-		if n < 0 { return 0 }
-		if n > cap { return cap }
+		if n < 0 {
+			return 0
+		}
+		if n > cap {
+			return cap
+		}
 		n
 	}
 
@@ -80,14 +84,22 @@ def Bulkhead {
 			.Closed => return false
 			.Empty => {}
 		}
-		if timeoutMs <= 0 { return false }
+		if timeoutMs <= 0 {
+			return false
+		}
 		// Cap each RecvTimeoutMs wait below I64 nanosecond overflow (~292 years).
 		let maxChunkMs: I64 = 86_400_000
 		let start = time.Instant.Now()
 		for true {
 			let remaining = timeoutMs - start.Elapsed().AsMillis()
-			if remaining <= 0 { return false }
-			let waitMs = if remaining > maxChunkMs { maxChunkMs } else { remaining }
+			if remaining <= 0 {
+				return false
+			}
+			let waitMs = if remaining > maxChunkMs {
+				maxChunkMs
+			} else {
+				remaining
+			}
 			match permits.RecvTimeoutMs(waitMs) {
 				.Ok(_) => return true
 				.Closed => return false

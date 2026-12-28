@@ -68,7 +68,9 @@ fun PruneExpiredLocked(st: ^KeyedLimiterState, nowMs: I64) -> I64 {
 
 fun EvictOldestLocked(st: ^KeyedLimiterState) -> Bool {
 	let keys = (*st).entries.Keys()
-	if keys.Len() == 0 { return false }
+	if keys.Len() == 0 {
+		return false
+	}
 	keys.Sort()
 	var bestKey = keys[0]
 	var bestSeen: I64 = 0
@@ -88,7 +90,9 @@ fun EvictOldestLocked(st: ^KeyedLimiterState) -> Bool {
 		}
 		i += 1
 	}
-	if !have { return false }
+	if !have {
+		return false
+	}
 	(*st).entries.Delete(bestKey)
 }
 

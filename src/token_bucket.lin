@@ -86,11 +86,17 @@ def TokenBucket {
 		}
 		var tmp = self
 		tmp.Refill(nowMs)
-		if tmp.tokens >= cost { return .Ok(0) }
+		if tmp.tokens >= cost {
+			return .Ok(0)
+		}
 		let needed = cost - tmp.tokens
 		let raw = needed / tmp.ratePerSec * 1000.0
-		if !IsFiniteF64(raw) || raw >= 9000000000000000000.0 { return .Ok(RES_I64_MAX) }
-		if raw <= 0.0 { return .Ok(0) }
+		if !IsFiniteF64(raw) || raw >= 9000000000000000000.0 {
+			return .Ok(RES_I64_MAX)
+		}
+		if raw <= 0.0 {
+			return .Ok(0)
+		}
 		let lo = raw as I64
 		let frac = raw - lo as F64
 		let ceil = if frac <= 1e-9 { lo } else { lo + 1 }

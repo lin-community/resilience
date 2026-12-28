@@ -73,7 +73,14 @@ def RetryPolicy {
 	}
 
 	/// Validates and builds a policy with explicit fields.
-	pub fun New(backoff: BackoffKind, baseDelayMs: I64, maxDelayMs: I64, maxAttempts: I64, maxElapsedMs: I64, jitter: Bool) -> RetryPolicy ! ResilienceError {
+	pub fun New(
+		backoff: BackoffKind,
+		baseDelayMs: I64,
+		maxDelayMs: I64,
+		maxAttempts: I64,
+		maxElapsedMs: I64,
+		jitter: Bool,
+	) -> RetryPolicy ! ResilienceError {
 		let policy = RetryPolicy{
 			maxAttempts: maxAttempts
 			baseDelayMs: baseDelayMs
@@ -102,7 +109,11 @@ def RetryPolicy {
 
 	/// Builds and validates a linear-delay policy (`maxDelayMs = baseDelayMs * maxAttempts`, saturating).
 	pub fun Linear(baseDelayMs: I64, maxAttempts: I64) -> RetryPolicy ! ResilienceError {
-		let cap = if baseDelayMs < 0 || maxAttempts < 1 { baseDelayMs } else { SatMulNonNeg(baseDelayMs, maxAttempts) }
+		let cap = if baseDelayMs < 0 || maxAttempts < 1 {
+			baseDelayMs
+		} else {
+			SatMulNonNeg(baseDelayMs, maxAttempts)
+		}
 		let policy = RetryPolicy{
 			maxAttempts: maxAttempts
 			baseDelayMs: baseDelayMs
@@ -130,7 +141,12 @@ def RetryPolicy {
 	}
 
 	/// Builds and validates an exponential policy with FullJitter enabled.
-	pub fun FullJitter(baseDelayMs: I64, maxDelayMs: I64, maxAttempts: I64, maxElapsedMs: I64) -> RetryPolicy ! ResilienceError {
+	pub fun FullJitter(
+		baseDelayMs: I64,
+		maxDelayMs: I64,
+		maxAttempts: I64,
+		maxElapsedMs: I64,
+	) -> RetryPolicy ! ResilienceError {
 		let policy = RetryPolicy{
 			maxAttempts: maxAttempts
 			baseDelayMs: baseDelayMs
@@ -168,7 +184,9 @@ def RetryPolicy {
 	@NoGC
 	pub fun NextDelayMs(self, attempt: I64, var rng: rand.Rng) -> I64 {
 		let raw = self.ComputeBaseDelayMs(attempt)
-		if !self.jitter || raw <= 0 { return raw }
+		if !self.jitter || raw <= 0 {
+			return raw
+		}
 		let span = raw as U64 + 1 as U64
 		let pick = rng.NextU64() % span
 		pick as I64
@@ -178,10 +196,18 @@ def RetryPolicy {
 	///
 	/// `attemptsDone` must include the initial call; `maxAttempts = 1` therefore means "no retries".
 	pub fun ShouldRetry(self, attemptsDone: I64, elapsedMs: I64) -> Bool {
-		if attemptsDone < 1 { return false }
-		if elapsedMs < 0 { return false }
-		if attemptsDone >= self.maxAttempts { return false }
-		if elapsedMs >= self.maxElapsedMs { return false }
+		if attemptsDone < 1 {
+			return false
+		}
+		if elapsedMs < 0 {
+			return false
+		}
+		if attemptsDone >= self.maxAttempts {
+			return false
+		}
+		if elapsedMs >= self.maxElapsedMs {
+			return false
+		}
 		true
 	}
 
@@ -191,12 +217,18 @@ def RetryPolicy {
 	/// retries are exhausted (`attempt >= maxAttempts`), elapsed time is already at/over budget,
 	/// or the next delay would exceed the remaining elapsed budget.
 	pub fun NextDelayMsWithin(self, attempt: I64, elapsedMs: I64, var rng: rand.Rng) -> ?I64 {
-		if attempt < 1 || attempt >= self.maxAttempts { return .None }
+		if attempt < 1 || attempt >= self.maxAttempts {
+			return .None
+		}
 		let elapsed = if elapsedMs < 0 { 0 } else { elapsedMs }
-		if elapsed >= self.maxElapsedMs { return .None }
+		if elapsed >= self.maxElapsedMs {
+			return .None
+		}
 		let delay = self.NextDelayMs(attempt, var rng)
 		let remaining = self.maxElapsedMs - elapsed
-		if delay > remaining { return .None }
+		if delay > remaining {
+			return .None
+		}
 		.Some(delay)
 	}
 }
@@ -213,33 +245,37 @@ fun RawDelayMs(backoff: BackoffKind, baseDelayMs: I64, maxDelayMs: I64, attempt:
 	match backoff {
 		.Fixed => base
 		.Linear => {
-			if base == 0 { return 0 }
-			if a > cap / base { return cap }
-			let d = a * base
-			if d > cap {
-				cap
-			} else {
-				d
+			if base == 0 {
+				return 0
 			}
+			if a > cap / base {
+				return cap
+			}
+			let d = a * base
+			if d > cap { cap } else { d }
 		}
 		.Exponential => {
-			if base == 0 { return 0 }
+			if base == 0 {
+				return 0
+			}
 			let shift = a - 1
 			// Explicit shift ceiling from the finalized spec: shift >= 30 caps immediately.
-			if shift >= 30 { return cap }
+			if shift >= 30 {
+				return cap
+			}
 			var d = base
 			var left = shift
 			for left > 0 && d < cap {
-				if d > cap / 2 { return cap }
+				if d > cap / 2 {
+					return cap
+				}
 				d = d * 2
 				left -= 1
 			}
-			if d < 0 { return cap }
-			if d > cap {
-				cap
-			} else {
-				d
+			if d < 0 {
+				return cap
 			}
+			if d > cap { cap } else { d }
 		}
 	}
 }

@@ -13,7 +13,7 @@ fun BenchTokenBucketAllow(b: ^testing.Bench) {
 	let counter: List[I64] = [0]
 	let clock: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % 4
 		let nowMs = clock[0]
 		var bucket = buckets[idx]
@@ -27,7 +27,7 @@ fun BenchTokenBucketAllow(b: ^testing.Bench) {
 		sink.Set(0, sink[0] + consumed)
 		clock.Set(0, nowMs + 1)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	if sink[0] <= 0 {
 		panic "bench BenchTokenBucketAllow sink was not consumed"
 	}
@@ -44,7 +44,7 @@ fun BenchSlidingWindowAllow(b: ^testing.Bench) {
 	let counter: List[I64] = [0]
 	let clock: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % 4
 		let nowMs = clock[0]
 		var window = windows[idx]
@@ -56,7 +56,7 @@ fun BenchSlidingWindowAllow(b: ^testing.Bench) {
 		sink.Set(0, sink[0] + signal)
 		clock.Set(0, nowMs + 1)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	if sink[0] <= 0 {
 		panic "bench BenchSlidingWindowAllow sink was not consumed"
 	}
@@ -73,7 +73,7 @@ fun BenchCircuitBreakerAllow(b: ^testing.Bench) {
 	let counter: List[I64] = [0]
 	let clock: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % 4
 		let nowMs = clock[0]
 		let breaker = breakers[idx]
@@ -86,7 +86,7 @@ fun BenchCircuitBreakerAllow(b: ^testing.Bench) {
 		sink.Set(0, sink[0] + signal)
 		clock.Set(0, nowMs + 1)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	if sink[0] <= 0 {
 		panic "bench BenchCircuitBreakerAllow sink was not consumed"
 	}
@@ -131,7 +131,7 @@ fun BenchRetryDelayCalc(b: ^testing.Bench) {
 	let rngs: List[rand.Rng] = [rand.Rng.FromSeed(0xB3E4C5D6 as U64)]
 	let counter: List[I64] = [0]
 	let sink: List[I64] = [0]
-	b.Iter(() => {
+	b.Iter { =>
 		let idx = counter[0] % 4
 		let attempt = 1 + counter[0] % 25
 		let policy = policies[idx]
@@ -141,7 +141,7 @@ fun BenchRetryDelayCalc(b: ^testing.Bench) {
 		b.Keep(delay)
 		sink.Set(0, sink[0] + delay)
 		counter.Set(0, counter[0] + 1)
-	})
+	}
 	if sink[0] <= 0 {
 		panic "bench BenchRetryDelayCalc sink was not consumed"
 	}

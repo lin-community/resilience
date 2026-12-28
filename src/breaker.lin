@@ -112,8 +112,12 @@ def CircuitBreakerCore {
 	/// in-flight probes are below `halfOpenMaxProbes`.
 	pub fun AllowAt(var self, nowMs: I64) -> Bool {
 		self.AdvanceClock(nowMs)
-		if self.state == .Closed { return true }
-		if self.state == .Open { return false }
+		if self.state == .Closed {
+			return true
+		}
+		if self.state == .Open {
+			return false
+		}
 		if self.halfOpenInFlight < self.cfg.halfOpenMaxProbes {
 			self.halfOpenInFlight += 1
 			return true
@@ -151,7 +155,9 @@ def CircuitBreakerCore {
 	/// immediately re-opens the breaker with `openedAtMs = nowMs`. Outcomes while `Open`
 	/// are ignored.
 	pub fun RecordFailureAt(var self, nowMs: I64) -> Unit {
-		if self.state == .Open { return }
+		if self.state == .Open {
+			return
+		}
 		if self.state == .HalfOpen {
 			self.TripOpen(nowMs)
 			self.consecutiveFailures = self.cfg.failureThreshold
@@ -202,7 +208,9 @@ def CircuitBreakerCore {
 	}
 
 	fun AdvanceClock(var self, nowMs: I64) {
-		if self.state != .Open { return }
+		if self.state != .Open {
+			return
+		}
 		if ElapsedMsSince(nowMs, self.openedAtMs) >= self.cfg.openDurationMs {
 			self.state = .HalfOpen
 			self.halfOpenInFlight = 0
@@ -251,11 +259,7 @@ fun NewBreakerState(core: CircuitBreakerCore, origin: time.Instant) -> ^CircuitB
 
 fun InstantToMs(st: ^CircuitBreakerState, instant: time.Instant) -> I64 {
 	let ms = instant.DurationSince((*st).origin).AsMillis()
-	if ms < 0 {
-		0
-	} else {
-		ms
-	}
+	if ms < 0 { 0 } else { ms }
 }
 
 def CircuitBreaker {

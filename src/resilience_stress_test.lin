@@ -11,7 +11,13 @@ struct StressResult {
 }
 
 @When(BuildTarget.HAS_THREADS)
-fun StressWorker(id: I64, iters: I64, breaker: CircuitBreaker, limiter: KeyedLimiter, bulkhead: Bulkhead) -> StressResult {
+fun StressWorker(
+	id: I64,
+	iters: I64,
+	breaker: CircuitBreaker,
+	limiter: KeyedLimiter,
+	bulkhead: Bulkhead,
+) -> StressResult {
 	var ok = true
 	var breakerAllows: I64 = 0
 	var quotaAllowed: I64 = 0
@@ -32,7 +38,11 @@ fun StressWorker(id: I64, iters: I64, breaker: CircuitBreaker, limiter: KeyedLim
 				ok = false
 			}
 		}
-		let key = if (i + id) % 2 == 0 { "shared-a" } else { "shared-b" }
+		let key = if (i + id) % 2 == 0 {
+			"shared-a"
+		} else {
+			"shared-b"
+		}
 		if limiter.AllowAt(key, 1000) {
 			quotaAllowed += 1
 		}
