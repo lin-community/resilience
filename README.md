@@ -1,5 +1,7 @@
 # resilience
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-dependency resilience primitives for the [Lin](https://github.com/linlang-dev/lin) language: deterministic retry/backoff with FullJitter, a three-state circuit breaker, token-bucket and dual-window sliding-window rate limiters with a bounded multi-key limiter, and a channel-based bulkhead. No FFI, no `unsafe`, no hidden wall clock in the core `*At(nowMs)` APIs.
 
 纯 Lin、零依赖的弹性容错原语库，提供确定性重试退避（含 FullJitter）、三态熔断器、令牌桶与双子窗滑动窗口限流器、有界多键限流器（防伪造键 OOM）以及基于 `Channel` 的并发舱壁。零 FFI、零 `unsafe`，核心 `*At(nowMs)` API 不依赖系统时钟。
@@ -21,20 +23,22 @@ Pure-Lin, zero-dependency resilience primitives for the [Lin](https://github.com
   - `SlidingWindow` (`New(limit: I64, windowMs: I64)`, `AllowAt(nowMs: I64) -> Bool`, `UsedAt(nowMs: I64) -> I64`, `ResetAt(nowMs: I64)`): O(1) dual-window (two-bucket) sliding-window approximation with zero per-request allocation and rollback-safe monotonic clamping.
   - `KeyedLimiter` (`New(limit: I64, windowMs: I64, maxKeys: I64)`, `AllowAt(key: String, nowMs: I64) -> Bool`): per-key `SlidingWindow` behind a `Channel[Bool]` mutex, with a hard **`maxKeys` cap**, lazy idle expiration (`2 * windowMs`), and oldest-key eviction when full. Forged unique keys can never grow memory past `maxKeys`.
 - **Bulkhead (`Bulkhead`)**:
-  - `Channel[Bool]` bounded permit pool with `New(maxConcurrent: I64)`, `TryAcquire()`, `AcquireTimeoutMs(timeoutMs)`, `Release()`, `Capacity()`, `Available()`, `InUse()`.
+  - `Channel[Bool]` bounded permit pool (with `!HAS_THREADS` single-threaded fallback for `wasm32-wasi` compatibility) with `New(maxConcurrent: I64)`, `TryAcquire()`, `AcquireTimeoutMs(timeoutMs)`, `Release()`, `Capacity()`, `Available()`, `InUse()`.
   - Exactly `maxConcurrent` permits exist; extra releases are ignored at capacity.
 - **Structured errors (`ResilienceError`)**:
   - `ResilienceErrorKind`: `.InvalidConfig`, `.LimitExceeded`, `.CircuitOpen`, `.BulkheadFull`, `.Timeout`; `ToString()` always starts with `"resilience: "`.
 - **Deterministic everywhere (`*At(nowMs)` APIs)**:
-  - All expiry/refill/backoff/breaker logic takes explicit millisecond timestamps and injected RNG; default no-arg breaker wrappers use `time.NowNanos() / 1_000_000`, and bulkhead timeout polling uses `time.Instant.Now()` / `time.SleepMillis`.
+  - All expiry/refill/backoff/breaker logic takes explicit millisecond timestamps and injected RNG; default no-arg breaker wrappers use `time.NowNanos() / 1_000_000`, and bulkhead timeout waits block on `Channel.RecvTimeoutMs` with a monotonic `time.Instant` deadline on threaded targets.
+- **`wasm32-wasi` compatibility**:
+  - Provides `@file:When(!BuildTarget.HAS_THREADS)` single-threaded fallbacks for synchronization primitives and `Bulkhead` so the package compiles cleanly without threads.
 
 ## Installation / 安装
 
-The package is named `resilience` (`0.1.0`), requires Lin `>=0.20.0`, and has zero dependencies (no `[dependencies]` entries, no FFI, no `unsafe`).
+The package is named `resilience` (`0.1.3`), requires Lin `>=0.22.0`, and has zero dependencies (no `[dependencies]` entries, no FFI, no `unsafe`).
 
 ```toml
 [dependencies]
-"lin-community/resilience" = ">=0.1.0"
+"lin-community/resilience" = "0.1.3"
 ```
 
 ## Quick Start / 快速开始
@@ -181,11 +185,11 @@ pub fun Main() -> I64 {
 
 ### Bulkhead (`bulkhead.lin`)
 
-- `Bulkhead`: `New(maxConcurrent: I64) -> Bulkhead ! ResilienceError`, `Capacity() -> I64`, `Available() -> I64`, `InUse() -> I64`, `TryAcquire() -> Bool`, `AcquireTimeoutMs(timeoutMs: I64) -> Bool` (polls with `time.SleepMillis(1)` until timeout; `timeoutMs <= 0` is a single non-blocking attempt), `Release()`.
+- `Bulkhead`: `New(maxConcurrent: I64) -> Bulkhead ! ResilienceError`, `Capacity() -> I64`, `Available() -> I64`, `InUse() -> I64`, `TryAcquire() -> Bool`, `AcquireTimeoutMs(timeoutMs: I64) -> Bool` (blocks on `Channel.RecvTimeoutMs` with a monotonic `time.Instant` deadline and no 1 ms polling loop on threaded targets; `timeoutMs <= 0` is a single non-blocking attempt), `Release()`.
 
 ## Performance Baselines
 
-Measured with isolated official `Lin 0.20.2` on `aarch64-macos` (shared host; numbers vary with load):
+Historical baseline measured with isolated official `Lin 0.20.2` on `aarch64-macos` (shared host; numbers vary with load):
 
 ```bash
 lin bench . --samples 5 --time 200ms
@@ -221,7 +225,7 @@ Notes (honest bottleneck analysis, no benchmark-specific shortcuts):
 - **`KeyedLimiter` eviction policy**: when full of unexpired keys, eviction is oldest `lastSeenMs` (lexicographic tie-break). Choose `maxKeys` and `windowMs` according to expected key cardinality.
 - **Circuit breaker `HalfOpen` semantics**: `halfOpenMaxProbes` bounds concurrent in-flight probes, and any failure in `HalfOpen` re-opens immediately with a fresh `openedAtMs`; `RecordSuccessAt`/`RecordFailureAt` while `Open` are ignored (call `AllowAt` first to advance the cooldown). `StateAt(nowMs)` lazily mutates `Open -> HalfOpen` when the cooldown elapsed.
 - **`time.Instant` convenience origin**: `CircuitBreaker`'s `*AtInstant` methods are relative to the instant captured at construction; do not mix them with unrelated `Instant` values or with unrelated `*At(nowMs)` time domains. Default no-arg methods use `time.NowNanos() / 1_000_000`.
-- **Bulkhead timeout is polling-based**: `AcquireTimeoutMs` waits with `time.SleepMillis(1)` granularity (no OS condition variable), and `Available()`/`InUse()` are best-effort snapshots from the channel length under concurrency.
+- **Bulkhead timeout semantics**: On threaded targets, `AcquireTimeoutMs` blocks via `Channel.RecvTimeoutMs` against a monotonic `time.Instant` deadline (no 1 ms polling loop), and `Available()`/`InUse()` are best-effort snapshots from the channel length under concurrency. On `!HAS_THREADS` targets (e.g., `wasm32-wasi`), a single-threaded fallback is used.
 
 ## License
 

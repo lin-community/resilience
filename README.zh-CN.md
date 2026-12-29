@@ -1,5 +1,7 @@
 # resilience
 
+[English](README.md) | 简体中文
+
 面向 [Lin](https://github.com/linlang-dev/lin) 编程语言的纯 Lin、零依赖弹性容错原语库：确定性重试退避（含 FullJitter）、三态熔断器、令牌桶与双子窗滑动窗口限流器、有界多键限流器（防伪造键 OOM），以及基于 `Channel` 的并发舱壁。零 FFI、零 `unsafe`，核心 `*At(nowMs)` API 不读取隐藏系统时钟。
 
 Pure-Lin, zero-dependency resilience primitives for Lin: deterministic retry/backoff with FullJitter, a three-state circuit breaker, token-bucket and dual-window sliding-window rate limiters with a bounded multi-key limiter, and a channel-based bulkhead. No FFI, no `unsafe`, and all core `*At(nowMs)` APIs are clock-injected.
@@ -21,20 +23,22 @@ Pure-Lin, zero-dependency resilience primitives for Lin: deterministic retry/bac
   - `SlidingWindow`（`New(limit: I64, windowMs: I64)`、`AllowAt(nowMs: I64) -> Bool`、`UsedAt(nowMs: I64) -> I64`、`ResetAt(nowMs: I64)`）：`O(1)` 双子窗近似滑动窗口，每次请求零分配，回拨安全夹紧。
   - `KeyedLimiter`（`New(limit: I64, windowMs: I64, maxKeys: I64)`、`AllowAt(key: String, nowMs: I64) -> Bool`）：每键独立 `SlidingWindow`，由 `Channel[Bool]` 互斥保护，带 **`maxKeys` 硬上限**、空闲过期（`2 * windowMs`）惰性淘汰与满时最久未用键淘汰。伪造唯一键永远无法使内存突破 `maxKeys`。
 - **并发舱壁（`Bulkhead`）**：
-  - 基于 `Channel[Bool]` 的有界许可池：`New(maxConcurrent: I64)`、`TryAcquire()`、`AcquireTimeoutMs(timeoutMs)`、`Release()`、`Capacity()`、`Available()`、`InUse()`。
+  - 基于 `Channel[Bool]` 的有界许可池（含面向 `wasm32-wasi` 的 `!HAS_THREADS` 单线程回退实现）：`New(maxConcurrent: I64)`、`TryAcquire()`、`AcquireTimeoutMs(timeoutMs)`、`Release()`、`Capacity()`、`Available()`、`InUse()`。
   - 许可数量严格等于 `maxConcurrent`，多余 `Release()` 在满池时被安全忽略。
 - **结构化错误（`ResilienceError`）**：
   - `ResilienceErrorKind`：`.InvalidConfig`、`.LimitExceeded`、`.CircuitOpen`、`.BulkheadFull`、`.Timeout`；`ToString()` 统一以 `"resilience: "` 开头。
 - **全链路确定性注入（`*At(nowMs)`）**：
-  - 过期、补充、退避、熔断逻辑均显式接收毫秒时间戳与注入 RNG；熔断器无参包装使用 `time.NowNanos() / 1_000_000`，舱壁超时轮询使用 `time.Instant.Now()` / `time.SleepMillis`。
+  - 过期、补充、退避、熔断逻辑均显式接收毫秒时间戳与注入 RNG；熔断器无参包装使用 `time.NowNanos() / 1_000_000`，舱壁超时等待在多线程目标上使用 `Channel.RecvTimeoutMs` 配合单调 `time.Instant` 截止时间（无 1 ms 轮询）。
+- **`wasm32-wasi` 兼容**：
+  - 为同步原语与 `Bulkhead` 提供 `@file:When(!BuildTarget.HAS_THREADS)` 单线程回退实现，可在无线程目标上直接编译。
 
 ## 安装 / Installation
 
-包名 `resilience`（`0.1.0`），要求 Lin `>=0.20.0`，零依赖（无 `[dependencies]` 项、无 FFI、无 `unsafe`）。
+包名 `resilience`（`0.1.3`），要求 Lin `>=0.22.0`，零依赖（无 `[dependencies]` 项、无 FFI、无 `unsafe`）。
 
 ```toml
 [dependencies]
-"lin-community/resilience" = ">=0.1.0"
+"lin-community/resilience" = "0.1.3"
 ```
 
 ## 快速开始 / Quick Start
@@ -181,11 +185,11 @@ pub fun Main() -> I64 {
 
 ### 并发舱壁（`bulkhead.lin`）
 
-- `Bulkhead`：`New(maxConcurrent: I64) -> Bulkhead ! ResilienceError`、`Capacity() -> I64`、`Available() -> I64`、`InUse() -> I64`、`TryAcquire() -> Bool`、`AcquireTimeoutMs(timeoutMs: I64) -> Bool`（以 `time.SleepMillis(1)` 粒度轮询至超时；`timeoutMs <= 0` 仅做一次非阻塞尝试）、`Release()`。
+- `Bulkhead`：`New(maxConcurrent: I64) -> Bulkhead ! ResilienceError`、`Capacity() -> I64`、`Available() -> I64`、`InUse() -> I64`、`TryAcquire() -> Bool`、`AcquireTimeoutMs(timeoutMs: I64) -> Bool`（多线程目标上基于 `Channel.RecvTimeoutMs` 与单调 `time.Instant` 截止时间阻塞等待，无 1 ms 轮询；`timeoutMs <= 0` 仅做一次非阻塞尝试）、`Release()`。
 
 ## 性能基线（Performance Baselines）
 
-使用隔离官方 `Lin 0.20.2` 在 `aarch64-macos` 实测（共享宿主机，数值随负载波动）：
+历史基线，使用隔离官方 `Lin 0.20.2` 在 `aarch64-macos` 实测（共享宿主机，数值随负载波动）：
 
 ```bash
 lin bench . --samples 5 --time 200ms
@@ -221,7 +225,7 @@ lin bench . --samples 5 --time 200ms
 - **`KeyedLimiter` 淘汰策略**：满且无过期键时按 `lastSeenMs` 最旧淘汰（字典序平局裁决）；请按预期键基数设置 `maxKeys` 与 `windowMs`。
 - **熔断器 `HalfOpen` 语义**：`halfOpenMaxProbes` 限制并发在途探测，`HalfOpen` 中任意失败立即重开并刷新 `openedAtMs`；`Open` 期间的 `RecordSuccessAt`/`RecordFailureAt` 被忽略（请先 `AllowAt` 推进冷却）。`StateAt(nowMs)` 会在冷却到期时惰性把 `Open` 推进为 `HalfOpen`。
 - **`time.Instant` 便捷入口基准**：`CircuitBreaker` 的 `*AtInstant` 方法相对创建时捕获的 instant；请勿与其他无关 `Instant` 或另一套 `*At(nowMs)` 时间域混用。默认无参方法使用 `time.NowNanos() / 1_000_000`。
-- **舱壁超时为轮询式**：`AcquireTimeoutMs` 以 `time.SleepMillis(1)` 粒度等待（非 OS 条件变量）；并发下 `Available()`/`InUse()` 基于通道长度的尽力快照。
+- **舱壁超时语义**：多线程目标下 `AcquireTimeoutMs` 通过 `Channel.RecvTimeoutMs` 与单调 `time.Instant` 截止时间阻塞等待（无 1 ms 轮询）；并发下 `Available()`/`InUse()` 基于通道长度的尽力快照。在 `!HAS_THREADS` 目标（如 `wasm32-wasi`）下自动使用单线程回退实现。
 
 ## 许可证
 
