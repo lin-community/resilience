@@ -1,0 +1,22 @@
+//! Multi-threaded lock backed by a 1-slot `Channel[Bool]` semaphore.
+@file:When(BuildTarget.HAS_THREADS)
+
+struct ResLock {
+	sem: Channel[Bool]
+}
+
+def ResLock {
+	fun New() -> ResLock {
+		let sem = Channel[Bool].New(1)
+		_ = sem.TrySend(true)
+		ResLock{ sem: sem }
+	}
+
+	fun Lock(self) {
+		_ = <-self.sem
+	}
+
+	fun Unlock(self) {
+		_ = self.sem.TrySend(true)
+	}
+}

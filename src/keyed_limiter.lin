@@ -17,7 +17,7 @@ struct KeyedLimiterState {
 	windowMs: I64
 	maxKeys: I64
 	expiryMs: I64
-	lock: Channel[Bool]
+	lock: ResLock
 	entries: Map[String, KeyEntry]
 	evictions: I64
 	expirations: I64
@@ -29,13 +29,11 @@ pub struct KeyedLimiter {
 }
 
 fun LockKeyedLimiter(st: ^KeyedLimiterState) {
-	let sem = (*st).lock
-	_ = <-sem
+	(*st).lock.Lock()
 }
 
 fun UnlockKeyedLimiter(st: ^KeyedLimiterState) {
-	let sem = (*st).lock
-	_ = sem.TrySend(true)
+	(*st).lock.Unlock()
 }
 
 fun NewKeyEntryRaw(limit: I64, windowMs: I64, nowMs: I64) -> KeyEntry {
@@ -108,14 +106,12 @@ def KeyedLimiter {
 		if maxKeys < 1 {
 			return .Err(ResilienceError.InvalidConfig("maxKeys must be >= 1"))
 		}
-		let sem = Channel[Bool].New(1)
-		_ = sem.TrySend(true)
 		let state = box KeyedLimiterState{
 			limit: limit
 			windowMs: windowMs
 			maxKeys: maxKeys
 			expiryMs: SatMulNonNeg(windowMs, 2)
-			lock: sem
+			lock: ResLock.New()
 			entries: Map[String, KeyEntry].New()
 			evictions: 0
 			expirations: 0

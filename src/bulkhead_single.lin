@@ -1,0 +1,71 @@
+//! Single-threaded bounded-concurrency bulkhead for targets without `BuildTarget.HAS_THREADS`.
+@file:When(!BuildTarget.HAS_THREADS)
+
+struct BulkheadState {
+	avail: I64
+	maxConcurrent: I64
+}
+
+/// Bounded bulkhead permit counter (single-threaded target implementation).
+pub struct Bulkhead {
+	state: ^BulkheadState
+}
+
+def Bulkhead {
+	/// Validates `maxConcurrent >= 1` and builds a bulkhead with that many permits.
+	pub fun New(maxConcurrent: I64) -> Bulkhead ! ResilienceError {
+		if maxConcurrent < 1 {
+			return .Err(ResilienceError.InvalidConfig("maxConcurrent must be >= 1"))
+		}
+		.Ok(Bulkhead{
+			state: box BulkheadState{ avail: maxConcurrent; maxConcurrent: maxConcurrent }
+		})
+	}
+
+	/// Returns the configured maximum concurrency.
+	pub fun Capacity(self) -> I64 {
+		(*self.state).maxConcurrent
+	}
+
+	/// Returns currently free permits (`0..maxConcurrent`).
+	pub fun Available(self) -> I64 {
+		let n = (*self.state).avail
+		let cap = (*self.state).maxConcurrent
+		if n < 0 {
+			return 0
+		}
+		if n > cap {
+			return cap
+		}
+		n
+	}
+
+	/// Returns currently held permits (`0..maxConcurrent`).
+	pub fun InUse(self) -> I64 {
+		self.Capacity() - self.Available()
+	}
+
+	/// Non-blocking permit acquisition; returns true if a permit was taken.
+	pub fun TryAcquire(self) -> Bool {
+		let st = self.state
+		if (*st).avail > 0 {
+			(*st).avail -= 1
+			return true
+		}
+		false
+	}
+
+	/// On single-threaded targets no other thread can release a permit while blocked,
+	/// so this performs a non-blocking attempt and returns `false` if exhausted.
+	pub fun AcquireTimeoutMs(self, _timeoutMs: I64) -> Bool {
+		self.TryAcquire()
+	}
+
+	/// Releases one permit back to the pool (extra releases are safely ignored at capacity).
+	pub fun Release(self) {
+		let st = self.state
+		if (*st).avail < (*st).maxConcurrent {
+			(*st).avail += 1
+		}
+	}
+}

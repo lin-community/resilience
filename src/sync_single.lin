@@ -1,0 +1,16 @@
+//! Single-threaded no-op lock for targets without `BuildTarget.HAS_THREADS` (e.g. `wasm32-wasi`).
+@file:When(!BuildTarget.HAS_THREADS)
+
+struct ResLock {
+	_pad: Bool
+}
+
+def ResLock {
+	fun New() -> ResLock {
+		ResLock{ _pad: false }
+	}
+
+	fun Lock(self) {}
+
+	fun Unlock(self) {}
+}

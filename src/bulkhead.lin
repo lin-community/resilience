@@ -6,6 +6,7 @@
 //! `Channel.RecvTimeoutMs` with a monotonic deadline (`time.Instant`) and zero
 //! polling. Exactly `maxConcurrent` permits exist; extra `Release()` calls are
 //! ignored at capacity.
+@file:When(BuildTarget.HAS_THREADS)
 
 import std.time
 

@@ -220,7 +220,7 @@ def CircuitBreakerCore {
 }
 
 struct CircuitBreakerState {
-	lock: Channel[Bool]
+	lock: ResLock
 	core: CircuitBreakerCore
 	origin: time.Instant
 }
@@ -242,19 +242,15 @@ pub fun MonotonicNowMs() -> I64 {
 }
 
 fun LockBreaker(st: ^CircuitBreakerState) {
-	let sem = (*st).lock
-	_ = <-sem
+	(*st).lock.Lock()
 }
 
 fun UnlockBreaker(st: ^CircuitBreakerState) {
-	let sem = (*st).lock
-	_ = sem.TrySend(true)
+	(*st).lock.Unlock()
 }
 
 fun NewBreakerState(core: CircuitBreakerCore, origin: time.Instant) -> ^CircuitBreakerState {
-	let sem = Channel[Bool].New(1)
-	_ = sem.TrySend(true)
-	box CircuitBreakerState{ lock: sem; core: core; origin: origin }
+	box CircuitBreakerState{ lock: ResLock.New(); core: core; origin: origin }
 }
 
 fun InstantToMs(st: ^CircuitBreakerState, instant: time.Instant) -> I64 {
