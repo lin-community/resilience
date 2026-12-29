@@ -245,3 +245,244 @@ fun TestStressTokenBucketSlidingWindowAndRetry(t: ^testing.Test) {
 	t.Assert(sum >= 0, "retry delay sum non-negative")
 	t.Assert(policy.ShouldRetry(1, 0), "policy still allows retry under budget")
 }
+
+struct AllPrimitivesResult {
+	ok: Bool
+	breakerAllows: I64
+	keyedAllows: I64
+	bulkAcquires: I64
+	bucketAllows: I64
+	windowAllows: I64
+	retryRuns: I64
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun AllPrimitivesWorker(
+	id: I64,
+	iters: I64,
+	breaker: CircuitBreaker,
+	keyed: KeyedLimiter,
+	bulkhead: Bulkhead,
+	activeBulk: Mutex[I64],
+	maxObservedBulk: Mutex[I64],
+	bucketMu: Mutex[TokenBucket],
+	windowMu: Mutex[SlidingWindow],
+) -> AllPrimitivesResult {
+	let ok = box true
+	var breakerAllows: I64 = 0
+	var keyedAllows: I64 = 0
+	var bulkAcquires: I64 = 0
+	var bucketAllows: I64 = 0
+	var windowAllows: I64 = 0
+	var retryRuns: I64 = 0
+	var rng = rand.Rng.FromSeed(0x9E3779B9u64 + id as U64 * 1337u64)
+	let policy = RetryPolicy{
+		backoff: .Exponential
+		baseDelayMs: 10
+		maxDelayMs: 100
+		maxAttempts: 4
+		maxElapsedMs: 1000
+		jitter: true
+	}
+	var i: I64 = 0
+	for i < iters {
+		let nowMs = 5000 + i * 5 + id
+		// 1. CircuitBreaker under 8-way contention.
+		if breaker.AllowAt(nowMs) {
+			breakerAllows += 1
+			if (i + id) % 7 == 0 {
+				breaker.RecordFailureAt(nowMs)
+			} else {
+				breaker.RecordSuccessAt(nowMs)
+			}
+		} else {
+			let st = breaker.StateAt(nowMs).ToString()
+			if st != "Closed" && st != "Open" && st != "HalfOpen" {
+				*ok = false
+			}
+		}
+
+		// 2. KeyedLimiter with capacity eviction + expiration under 8-way contention.
+		let k = "u:" + ((id * 13 + i) % 16).ToString()
+		if keyed.AllowAt(k, nowMs) {
+			keyedAllows += 1
+		}
+		if keyed.KeyCount() > 8 {
+			*ok = false
+		}
+
+		// 3. Bulkhead strict concurrency cap verification under 8-way contention.
+		let acquired = if i % 11 == 0 {
+			bulkhead.AcquireTimeoutMs(2)
+		} else {
+			bulkhead.TryAcquire()
+		}
+		if acquired {
+			bulkAcquires += 1
+			let curActive = box (0 as I64)
+			activeBulk.With { v =>
+				*v = *v + 1
+				*curActive = *v
+			}
+			let snap = *curActive
+			maxObservedBulk.With { m =>
+				if snap > *m {
+					*m = snap
+				}
+			}
+			if snap > 3 {
+				*ok = false
+			}
+			activeBulk.With { v =>
+				*v = *v - 1
+			}
+			bulkhead.Release()
+		}
+
+		// 4. Shared TokenBucket & SlidingWindow behind Mutex under 8-way contention.
+		let bAllowed = box false
+		bucketMu.With { tb =>
+			match (*tb).AllowAt(1.0, nowMs) {
+				.Ok(v) => {
+					*bAllowed = v
+				}
+				.Err(_) => {
+					*ok = false
+				}
+			}
+		}
+		if *bAllowed {
+			bucketAllows += 1
+		}
+
+		let wAllowed = box false
+		windowMu.With { sw =>
+			*wAllowed = (*sw).AllowAt(nowMs)
+		}
+		if *wAllowed {
+			windowAllows += 1
+		}
+
+		// 5. Retry executor with FullJitter + non-retryable short-circuit.
+		if i % 8 == 0 {
+			let backoffCalls = box (0 as I64)
+			let res = Retry[I64, ResilienceError](
+				policy,
+				var rng,
+				(attempt: I64) => {
+					if id % 2 == 0 && attempt == 1 {
+						.Err(ResilienceError.InvalidConfig("non-retryable"))
+					} else if attempt < 3 {
+						.Err(ResilienceError.Timeout("transient"))
+					} else {
+						.Ok(attempt)
+					}
+				},
+				(e: ResilienceError) => e.kind == .Timeout,
+				(delay: I64) => {
+					if delay < 0 || delay > 100 {
+						*ok = false
+					}
+					*backoffCalls = *backoffCalls + 1
+				},
+			)
+			if id % 2 == 0 {
+				match res {
+					.Ok(_) => {
+						*ok = false
+					}
+					.Err(e) => if e.kind != .InvalidConfig || *backoffCalls != 0 {
+						*ok = false
+					}
+				}
+			} else {
+				match res {
+					.Ok(v) => if v != 3 || *backoffCalls != 2 {
+						*ok = false
+					}
+					.Err(_) => {
+						*ok = false
+					}
+				}
+			}
+			retryRuns += 1
+		}
+		i += 1
+	}
+	AllPrimitivesResult{
+		ok: *ok
+		breakerAllows: breakerAllows
+		keyedAllows: keyedAllows
+		bulkAcquires: bulkAcquires
+		bucketAllows: bucketAllows
+		windowAllows: windowAllows
+		retryRuns: retryRuns
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestEightCoroutinesAllPrimitivesRace(t: ^testing.Test) {
+	let breaker = ExpectOkBreaker(
+		t,
+		CircuitBreaker.New(BreakerOptions{
+			failureThreshold: 3
+			openDurationMs: 40
+			halfOpenMaxProbes: 2
+			successThreshold: 2
+		}),
+		"8c breaker",
+	)
+	let keyed = ExpectOkKeyed(t, KeyedLimiter.New(4, 100, 8), "8c keyed")
+	let bulkhead = match Bulkhead.New(3) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("8c bulkhead failed: " + e.ToString())
+			return
+		}
+	}
+	let activeBulk = Mutex[I64].New(0)
+	let maxObservedBulk = Mutex[I64].New(0)
+	let bucketMu = Mutex[TokenBucket].New(ExpectOkTokenBucket(t, TokenBucket.New(100.0, 20.0), "8c bucket"))
+	let windowMu = Mutex[SlidingWindow].New(ExpectOkSlidingWindow(t, SlidingWindow.New(10, 50), "8c window"))
+
+	let tasks: List[Task[AllPrimitivesResult]] = []
+	var w: I64 = 0
+	for w < 8 {
+		tasks.Push(spawn AllPrimitivesWorker(w, 350, breaker, keyed, bulkhead, activeBulk, maxObservedBulk, bucketMu, windowMu))
+		w += 1
+	}
+
+	var allOk = true
+	var totalBreaker: I64 = 0
+	var totalKeyed: I64 = 0
+	var totalBulk: I64 = 0
+	var totalBucket: I64 = 0
+	var totalWindow: I64 = 0
+	var totalRetry: I64 = 0
+	for task in tasks {
+		let r = task.Join()
+		if !r.ok {
+			allOk = false
+		}
+		totalBreaker += r.breakerAllows
+		totalKeyed += r.keyedAllows
+		totalBulk += r.bulkAcquires
+		totalBucket += r.bucketAllows
+		totalWindow += r.windowAllows
+		totalRetry += r.retryRuns
+	}
+	t.Assert(allOk, "all 8 coroutines passed every primitive invariant")
+	t.Assert(totalBreaker > 0, "breaker exercised")
+	t.Assert(totalKeyed > 0, "keyed limiter exercised")
+	t.Assert(totalBulk > 0, "bulkhead exercised")
+	t.Assert(totalBucket > 0, "token bucket exercised")
+	t.Assert(totalWindow > 0, "sliding window exercised")
+	t.Assert(totalRetry > 0, "retry executor exercised")
+	t.Assert(maxObservedBulk.Get() <= 3, "bulkhead never exceeded maxConcurrent=3")
+	t.Equal(activeBulk.Get(), 0, "no leaked bulkhead holders")
+	t.Equal(bulkhead.InUse(), 0, "bulkhead InUse == 0")
+	t.Equal(bulkhead.Available(), 3, "bulkhead Available == 3")
+	t.Assert(keyed.KeyCount() <= 8, "keyed limiter stayed within maxKeys=8")
+	t.Assert(keyed.Evictions() + keyed.Expirations() > 0, "keyed limiter exercised eviction/expiration")
+}

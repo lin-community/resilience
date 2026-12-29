@@ -127,7 +127,30 @@ def SlidingWindow {
 			return 0
 		}
 		let remaining = self.windowMs - elapsed
-		let weighted = SatMulNonNeg(self.previousCount, remaining) / self.windowMs
+		let weighted = WeightedPrev(self.previousCount, remaining, self.windowMs)
 		SatAddNonNeg(self.currentCount, weighted)
 	}
+}
+
+/// Overflow-safe `floor(prev * remaining / windowMs)` for non-negative values.
+@NoGC
+fun WeightedPrev(prev: I64, remaining: I64, windowMs: I64) -> I64 {
+	if prev <= 0 || remaining <= 0 || windowMs <= 0 {
+		return 0
+	}
+	if remaining >= windowMs {
+		return prev
+	}
+	if prev <= RES_I64_MAX / remaining {
+		return prev * remaining / windowMs
+	}
+	let ratio = remaining as F64 / windowMs as F64
+	let est = (prev as F64 * ratio) as I64
+	if est < 0 {
+		return 0
+	}
+	if est > prev {
+		return prev
+	}
+	est
 }

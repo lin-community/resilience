@@ -233,6 +233,47 @@ def RetryPolicy {
 	}
 }
 
+/// Executes `op` up to `policy.maxAttempts` times (passing 1-based attempt ordinal),
+/// short-circuiting immediately when `isRetryable(err)` returns `false`.
+///
+/// Deterministic and sans-IO: backoff delays are computed with `NextDelayMsWithin`,
+/// accumulated against `policy.maxElapsedMs`, and delivered to `onBackoff(delayMs)`
+/// before each retry.
+pub fun Retry[T, E](
+	policy: RetryPolicy,
+	var rng: rand.Rng,
+	op: (I64) -> T ! E,
+	isRetryable: (E) -> Bool,
+	onBackoff: (I64) -> Unit,
+) -> T ! E {
+	let maxAttempts = if policy.maxAttempts < 1 {
+		1
+	} else {
+		policy.maxAttempts
+	}
+	var attempt: I64 = 1
+	var elapsedMs: I64 = 0
+	for attempt < maxAttempts {
+		match op(attempt) {
+			.Ok(v) => return .Ok(v)
+			.Err(e) => {
+				if !isRetryable(e) {
+					return .Err(e)
+				}
+				match policy.NextDelayMsWithin(attempt, elapsedMs, var rng) {
+					.Some(delay) => {
+						onBackoff(delay)
+						elapsedMs = SatAddNonNeg(elapsedMs, delay)
+						attempt += 1
+					}
+					.None => return .Err(e)
+				}
+			}
+		}
+	}
+	op(attempt)
+}
+
 /// Pure saturating delay computation for a policy curve.
 @NoGC
 fun RawDelayMs(backoff: BackoffKind, baseDelayMs: I64, maxDelayMs: I64, attempt: I64) -> I64 {

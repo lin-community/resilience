@@ -223,6 +223,7 @@ struct CircuitBreakerState {
 	lock: ResLock
 	core: CircuitBreakerCore
 	origin: time.Instant
+	originMs: I64
 }
 
 /// Concurrency-safe circuit breaker backed by a `Channel[Bool]` mutex.
@@ -250,12 +251,28 @@ fun UnlockBreaker(st: ^CircuitBreakerState) {
 }
 
 fun NewBreakerState(core: CircuitBreakerCore, origin: time.Instant) -> ^CircuitBreakerState {
-	box CircuitBreakerState{ lock: ResLock.New(); core: core; origin: origin }
+	box CircuitBreakerState{
+		lock: ResLock.New()
+		core: core
+		origin: origin
+		originMs: MonotonicNowMs()
+	}
 }
 
 fun InstantToMs(st: ^CircuitBreakerState, instant: time.Instant) -> I64 {
-	let ms = instant.DurationSince((*st).origin).AsMillis()
-	if ms < 0 { 0 } else { ms }
+	let delta = instant.DurationSince((*st).origin).AsMillis()
+	let base = (*st).originMs
+	if delta >= 0 {
+		if base > RES_I64_MAX - delta {
+			return RES_I64_MAX
+		}
+		return base + delta
+	}
+	let minI64 = -RES_I64_MAX - 1
+	if base < minI64 - delta {
+		return minI64
+	}
+	base + delta
 }
 
 def CircuitBreaker {

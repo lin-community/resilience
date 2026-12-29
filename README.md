@@ -34,11 +34,11 @@ Pure-Lin, zero-dependency resilience primitives for the [Lin](https://github.com
 
 ## Installation / 安装
 
-The package is named `resilience` (`0.1.3`), requires Lin `>=0.22.0`, and has zero dependencies (no `[dependencies]` entries, no FFI, no `unsafe`).
+The package is named `resilience` (`0.1.4`), requires Lin `>=0.22.0`, and has zero dependencies (no `[dependencies]` entries, no FFI, no `unsafe`).
 
 ```toml
 [dependencies]
-"lin-community/resilience" = "0.1.3"
+"lin-community/resilience" = "0.1.4"
 ```
 
 ## Quick Start / 快速开始
@@ -156,6 +156,7 @@ pub fun Main() -> I64 {
   - `NextDelayMs(attempt, var rng: rand.Rng) -> I64` (pure per injected RNG; `attempt` is 1-based retry ordinal; FullJitter returns uniform `[0, rawDelay]`).
   - `ShouldRetry(attemptsDone, elapsedMs) -> Bool` (`attemptsDone` includes the initial call; `maxAttempts = 1` means no retries).
   - `NextDelayMsWithin(attempt, elapsedMs, var rng) -> ?I64` (`.None` when retries exhausted, elapsed at/over budget, or next delay exceeds remaining `maxElapsedMs`).
+- `Retry[T, E](policy, var rng, op, isRetryable, onBackoff) -> T ! E`: deterministic sans-IO retry executor enforcing `maxAttempts`, `maxElapsedMs`, FullJitter bounds, and immediate short-circuit on non-retryable errors (`!isRetryable(err)`).
 
 ### Circuit Breaker (`breaker.lin`)
 

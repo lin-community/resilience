@@ -34,11 +34,11 @@ Pure-Lin, zero-dependency resilience primitives for Lin: deterministic retry/bac
 
 ## 安装 / Installation
 
-包名 `resilience`（`0.1.3`），要求 Lin `>=0.22.0`，零依赖（无 `[dependencies]` 项、无 FFI、无 `unsafe`）。
+包名 `resilience`（`0.1.4`），要求 Lin `>=0.22.0`，零依赖（无 `[dependencies]` 项、无 FFI、无 `unsafe`）。
 
 ```toml
 [dependencies]
-"lin-community/resilience" = "0.1.3"
+"lin-community/resilience" = "0.1.4"
 ```
 
 ## 快速开始 / Quick Start
@@ -156,6 +156,7 @@ pub fun Main() -> I64 {
   - `NextDelayMs(attempt, var rng: rand.Rng) -> I64`（纯函数，按注入 RNG 计算；`attempt` 为 1 起始重试序号；FullJitter 返回 `[0, rawDelay]` 均匀值）。
   - `ShouldRetry(attemptsDone, elapsedMs) -> Bool`（`attemptsDone` 含首次调用；`maxAttempts = 1` 表示不重试）。
   - `NextDelayMsWithin(attempt, elapsedMs, var rng) -> ?I64`（重试耗尽、经过时间达到/超过预算、或下次延迟超过剩余 `maxElapsedMs` 时返回 `.None`）。
+- `Retry[T, E](policy, var rng, op, isRetryable, onBackoff) -> T ! E`：确定性无 IO 重试执行器，严格遵守 `maxAttempts`、`maxElapsedMs` 与 FullJitter 边界，遇到不可重试错误（`!isRetryable(err)`）立即短路返回。
 
 ### 熔断器（`breaker.lin`）
 

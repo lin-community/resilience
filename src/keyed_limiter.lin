@@ -64,22 +64,26 @@ fun PruneExpiredLocked(st: ^KeyedLimiterState, nowMs: I64) -> I64 {
 	removed
 }
 
-fun EvictOldestLocked(st: ^KeyedLimiterState) -> Bool {
+fun PruneOrEvictLocked(st: ^KeyedLimiterState, nowMs: I64) {
+	let expiry = (*st).expiryMs
 	let keys = (*st).entries.Keys()
 	if keys.Len() == 0 {
-		return false
+		return
 	}
-	keys.Sort()
-	var bestKey = keys[0]
+	var removed: I64 = 0
+	var bestKey = ""
 	var bestSeen: I64 = 0
-	var have = false
+	var haveBest = false
 	var i: I64 = 0
 	for i < keys.Len() {
 		let key = keys[i]
 		match (*st).entries.Get(key) {
 			.Some(entry) => {
-				if !have || entry.lastSeenMs < bestSeen {
-					have = true
+				if ElapsedMsSince(nowMs, entry.lastSeenMs) >= expiry {
+					_ = (*st).entries.Delete(key)
+					removed += 1
+				} else if !haveBest || entry.lastSeenMs < bestSeen || (entry.lastSeenMs == bestSeen && key < bestKey) {
+					haveBest = true
 					bestSeen = entry.lastSeenMs
 					bestKey = key
 				}
@@ -88,10 +92,13 @@ fun EvictOldestLocked(st: ^KeyedLimiterState) -> Bool {
 		}
 		i += 1
 	}
-	if !have {
-		return false
+	if removed > 0 {
+		(*st).expirations += removed
+		return
 	}
-	(*st).entries.Delete(bestKey)
+	if haveBest && (*st).entries.Delete(bestKey) {
+		(*st).evictions += 1
+	}
 }
 
 def KeyedLimiter {
@@ -148,18 +155,13 @@ def KeyedLimiter {
 			.Some(existing) => existing
 			.None => {
 				if (*state).entries.Len() >= maxKeys {
-					let removed = PruneExpiredLocked(state, nowMs)
-					if removed == 0 {
-						if EvictOldestLocked(state) {
-							(*state).evictions += 1
-						}
-					}
+					PruneOrEvictLocked(state, nowMs)
 				}
 				NewKeyEntryRaw((*state).limit, (*state).windowMs, nowMs)
 			}
 		}
 		let allowed = entry.window.AllowAt(nowMs)
-		entry.lastSeenMs = nowMs
+		entry.lastSeenMs = ClampNowMs(entry.lastSeenMs, nowMs)
 		(*state).entries.Set(key, entry)
 		allowed
 	}
@@ -211,12 +213,7 @@ def KeyedLimiter {
 		defer {
 			UnlockKeyedLimiter(state)
 		}
-		let keys = (*state).entries.Keys()
-		var i: I64 = 0
-		for i < keys.Len() {
-			_ = (*state).entries.Delete(keys[i])
-			i += 1
-		}
+		(*state).entries = Map[String, KeyEntry].New()
 		(*state).evictions = 0
 		(*state).expirations = 0
 	}

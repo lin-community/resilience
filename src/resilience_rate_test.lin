@@ -203,3 +203,58 @@ fun TestBulkheadAcquireTimeoutMsWakesOnRelease(t: ^testing.Test) {
 	bh.Release()
 	t.Equal(bh.Available(), 1, "permit released cleanly")
 }
+
+@Test
+fun TestTokenBucketTinyDeficitAndZeroNegDelta(t: ^testing.Test) {
+	// Tiny deficit with high rate: AllowAt is false, so WaitMsAt MUST be >= 1 (never 0).
+	let fast = ExpectOkTokenBucket(t, TokenBucket.New(1_000_000_000_000.0, 2.0), "fast bucket")
+	var fb = fast
+	t.Assert(ExpectOkBool(t, fb.AllowAt(2.0, 1000), "drain fast bucket"), "drained")
+	t.Assert(!ExpectOkBool(t, fb.AllowAt(1.0, 1000), "zero delta denied"), "zero delta does not refill")
+	t.Assert(!ExpectOkBool(t, fb.AllowAt(1.0, 999), "negative delta denied"), "negative delta does not refill")
+	let wait = ExpectOkWait(t, fb.WaitMsAt(1.0, 1000), "tiny deficit wait")
+	t.Assert(wait >= 1, "WaitMsAt must return >= 1 when AllowAt would deny")
+}
+
+@Test
+fun TestSlidingWindowLargeWindowOverflowSafe(t: ^testing.Test) {
+	// Regression test: previousCount * remaining > I64_MAX must not underestimate via I64 saturation.
+	let windowMs: I64 = 1_000_000_000_000_000
+	let win = ExpectOkSlidingWindow(t, SlidingWindow.New(1_000_000, windowMs), "large window")
+	var w = win
+	var i: I64 = 0
+	for i < 20000 {
+		t.Assert(w.AllowAt(0), "fill previous window")
+		i += 1
+	}
+	// At midpoint of next window: elapsed = 5e14, remaining = 5e14 => weighted should be ~10000.
+	let used = w.UsedAt(windowMs + windowMs / 2)
+	t.Assert(used >= 9999 && used <= 10001, "large window weighted count accurate without overflow underestimation")
+}
+
+@Test
+fun TestKeyedLimiterRollbackDoesNotPrematurelyExpire(t: ^testing.Test) {
+	let kl = ExpectOkKeyed(t, KeyedLimiter.New(2, 100, 4), "rollback keyed")
+	t.Assert(kl.AllowAt("a", 1000), "a1 at 1000")
+	// Rollback to 500 must NOT rewind lastSeenMs from 1000 to 500.
+	t.Assert(kl.AllowAt("a", 500), "a2 at 500")
+	t.Assert(!kl.AllowAt("a", 500), "a3 denied at 500")
+	// At t = 700 (which is 500 + 200 = 2 * windowMs after 500, but < 1000),
+	// key "a" must NOT expire prematurely and must remain rate limited!
+	t.Assert(!kl.AllowAt("a", 700), "a still denied at 700 (no premature expiry from rollback)")
+	t.Equal(kl.Expirations(), 0, "no premature expiration on rollback")
+	// At t = 1200 (1000 + 2 * windowMs), key "a" expires normally.
+	t.Assert(kl.AllowAt("a", 1200), "a expires normally at 1200")
+	t.Equal(kl.Expirations(), 1, "exact 1 expiration at 1200")
+
+	// Deterministic tie-breaking eviction at identical timestamps (lexicographically smallest key evicted).
+	let det = ExpectOkKeyed(t, KeyedLimiter.New(1, 100, 2), "det eviction")
+	t.Assert(det.AllowAt("z-key", 10), "insert z-key")
+	t.Assert(det.AllowAt("a-key", 10), "insert a-key")
+	t.Assert(det.AllowAt("m-key", 10), "insert m-key evicts a-key")
+	t.Equal(det.KeyCount(), 2, "capped at 2")
+	t.Equal(det.Evictions(), 1, "1 eviction")
+	// z-key is still present and exhausted (limit=1); a-key was evicted so it would be fresh.
+	t.Assert(!det.AllowAt("z-key", 10), "z-key retained and still exhausted")
+	t.Assert(!det.AllowAt("m-key", 10), "m-key retained and still exhausted")
+}

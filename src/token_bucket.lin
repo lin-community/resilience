@@ -95,12 +95,13 @@ def TokenBucket {
 			return .Ok(RES_I64_MAX)
 		}
 		if raw <= 0.0 {
-			return .Ok(0)
+			return .Ok(1)
 		}
 		let lo = raw as I64
 		let frac = raw - lo as F64
 		let ceil = if frac <= 1e-9 { lo } else { lo + 1 }
-		.Ok(ceil)
+		let wait = if ceil < 1 { 1 } else { ceil }
+		.Ok(wait)
 	}
 
 	/// Returns whole/fractional tokens available at `nowMs` without mutating the bucket.
