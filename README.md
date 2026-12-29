@@ -16,12 +16,12 @@ Pure-Lin, zero-dependency resilience primitives for the [Lin](https://github.com
 - **Three-state circuit breaker (`CircuitBreaker` / `CircuitBreakerCore`)**:
   - `Closed -> Open -> HalfOpen -> Closed/Open` with `BreakerOptions` (`failureThreshold`, `openDurationMs`, `halfOpenMaxProbes`, `successThreshold`).
   - Deterministic `AllowAt(nowMs)`, `RecordSuccessAt(nowMs)`, `RecordFailureAt(nowMs)`, `StateAt(nowMs)`; `StateAt` lazily advances `Open -> HalfOpen` at the exact deadline.
-  - `CircuitBreakerCore` is a pure single-threaded value state machine; `CircuitBreaker` wraps it behind a `Channel[Bool]` mutex. Default no-arg methods (`Allow()`, `RecordSuccess()`, `RecordFailure()`, `State()`) use the monotonic clock `time.NowNanos() / 1_000_000` (never `SystemTime`), and `*AtInstant(instant)` variants are relative to the creation `Instant`.
+  - `CircuitBreakerCore` is a pure single-threaded value state machine; `CircuitBreaker` wraps it behind an adaptive `core.atomic.Bool` spin+yield mutex (with `!HAS_THREADS` fallback). Default no-arg methods (`Allow()`, `RecordSuccess()`, `RecordFailure()`, `State()`) use the monotonic clock `time.NowNanos() / 1_000_000` (never `SystemTime`), and `*AtInstant(instant)` variants are relative to the creation `Instant`.
   - Clock rollback clamps elapsed time to zero, so an open breaker never expires early; extreme timestamps saturate safely.
 - **Rate limiters**:
   - `TokenBucket` (`New(ratePerSec: F64, burst: F64)`, `AllowAt(cost: F64, nowMs: I64)`, `WaitMsAt(cost: F64, nowMs: I64)`, `TokensAt(nowMs: I64)`, `ResetAt(nowMs: I64)`): `F64` token accounting with finite checks, burst capacity cap, and rollback-safe clock handling.
   - `SlidingWindow` (`New(limit: I64, windowMs: I64)`, `AllowAt(nowMs: I64) -> Bool`, `UsedAt(nowMs: I64) -> I64`, `ResetAt(nowMs: I64)`): O(1) dual-window (two-bucket) sliding-window approximation with zero per-request allocation and rollback-safe monotonic clamping.
-  - `KeyedLimiter` (`New(limit: I64, windowMs: I64, maxKeys: I64)`, `AllowAt(key: String, nowMs: I64) -> Bool`): per-key `SlidingWindow` behind a `Channel[Bool]` mutex, with a hard **`maxKeys` cap**, lazy idle expiration (`2 * windowMs`), and oldest-key eviction when full. Forged unique keys can never grow memory past `maxKeys`.
+  - `KeyedLimiter` (`New(limit: I64, windowMs: I64, maxKeys: I64)`, `AllowAt(key: String, nowMs: I64) -> Bool`): per-key `SlidingWindow` behind an adaptive `core.atomic.Bool` spin+yield mutex, with a hard **`maxKeys` cap**, lazy idle expiration (`2 * windowMs`), and oldest-key eviction when full. Forged unique keys can never grow memory past `maxKeys`.
 - **Bulkhead (`Bulkhead`)**:
   - `Channel[Bool]` bounded permit pool (with `!HAS_THREADS` single-threaded fallback for `wasm32-wasi` compatibility) with `New(maxConcurrent: I64)`, `TryAcquire()`, `AcquireTimeoutMs(timeoutMs)`, `Release()`, `Capacity()`, `Available()`, `InUse()`.
   - Exactly `maxConcurrent` permits exist; extra releases are ignored at capacity.
@@ -34,11 +34,11 @@ Pure-Lin, zero-dependency resilience primitives for the [Lin](https://github.com
 
 ## Installation / 安装
 
-The package is named `resilience` (`0.1.4`), requires Lin `>=0.22.0`, and has zero dependencies (no `[dependencies]` entries, no FFI, no `unsafe`).
+The package is named `resilience` (`0.1.5`), requires Lin `>=0.22.0-rc.1`, and has zero dependencies (no `[dependencies]` entries, no FFI, no `unsafe`).
 
 ```toml
 [dependencies]
-"lin-community/resilience" = "0.1.4"
+"lin-community/resilience" = "0.1.5"
 ```
 
 ## Quick Start / 快速开始
@@ -190,25 +190,26 @@ pub fun Main() -> I64 {
 
 ## Performance Baselines
 
-Historical baseline measured with isolated official `Lin 0.20.2` on `aarch64-macos` (shared host; numbers vary with load):
+Measured with official `Lin 0.22.0-rc.1` on Apple M6 (`aarch64-macos`):
 
 ```bash
 lin bench . --samples 5 --time 200ms
 ```
 
-| Benchmark | Median | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchTokenBucketAllow` | 181.8 ns | 35.6% | 0 B | 0 |
-| `BenchSlidingWindowAllow` | 319.1 ns | 50.2% | 0 B | 0 |
-| `BenchCircuitBreakerAllow` | 1.2 µs | 41.4% | 0 B | 0 |
-| `BenchRetryDelayCalc` | 152.5 ns | 8.7% | 0 B | 0 |
+| Benchmark | `0.1.4` Baseline | `0.1.5` | Speedup | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|
+| `BenchCircuitBreakerAllow` | `107.0 ns` | **`30.6 ns`** | **3.50x** | `0 B` | `0` |
+| `BenchSlidingWindowAllow` | `45.0 ns` | **`35.3 ns`** | **1.27x** | `0 B` | `0` |
+| `BenchRetryDelayCalc` | `22.1 ns` | **`19.0 ns`** | **1.16x** | `0 B` | `0` |
+| `BenchTokenBucketAllow` | `25.2 ns` | **`24.9 ns`** | `1.01x` | `0 B` | `0` |
+| `BenchKeyedLimiterAllow` | `-` | **`200.4 ns`** | `-` | `0 B` | `0` |
 
 Notes (honest bottleneck analysis, no benchmark-specific shortcuts):
 
-- All four benchmarks rotate multiple pre-built instances/samples and consume results through `b.Keep` plus a cumulative sink; no input-specific shortcut, hidden cache, or disabled validation exists.
-- `BenchTokenBucketAllow` and `BenchSlidingWindowAllow` are allocation-free per operation (O(1) arithmetic state).
-- `BenchCircuitBreakerAllow` is dominated by the `Channel[Bool]` mutex pair (`<-` receive + `TrySend`) around each state-machine step, which is the intentional price of concurrency safety; the pure `CircuitBreakerCore` path is allocation-free integer logic.
-- `BenchRetryDelayCalc` rotates Fixed / Linear / Exponential / FullJitter samples; FullJitter consumes the injected deterministic `Rng` only when enabled.
+- All five benchmarks rotate multiple pre-built instances/samples and consume results through `b.Keep` plus a cumulative sink; no input-specific shortcut, hidden cache, or disabled validation exists.
+- `BenchTokenBucketAllow`, `BenchSlidingWindowAllow`, `BenchCircuitBreakerAllow`, `BenchRetryDelayCalc`, and `BenchKeyedLimiterAllow` are all **`0 B / 0 allocs`** per operation.
+- `CircuitBreaker` and `KeyedLimiter` use an adaptive `core.atomic.Bool` spin+yield lock (`32` spins via `core.arch.SpinHint()` before `std.runtime.Yield()`), eliminating `Channel[Bool]` send/recv overhead on uncontended hot paths while staying fast under `--race` contention.
+- `SlidingWindow` avoids 64-bit hardware divisions in `WeightedPrev` (when `(prev | remaining) <= 0x7FFFFFFF`) and single-window boundary advances, and `RetryPolicy.ComputeBaseDelayMs` computes exponential backoff via O(1) shift bounds instead of a loop.
 
 ## Verification
 

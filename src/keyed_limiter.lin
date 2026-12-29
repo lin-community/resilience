@@ -42,59 +42,76 @@ fun NewKeyEntryRaw(limit: I64, windowMs: I64, nowMs: I64) -> KeyEntry {
 
 fun PruneExpiredLocked(st: ^KeyedLimiterState, nowMs: I64) -> I64 {
 	let expiry = (*st).expiryMs
-	let keys = (*st).entries.Keys()
-	var removed: I64 = 0
-	var i: I64 = 0
-	for i < keys.Len() {
-		let key = keys[i]
-		match (*st).entries.Get(key) {
-			.Some(entry) => {
-				if ElapsedMsSince(nowMs, entry.lastSeenMs) >= expiry {
-					_ = (*st).entries.Delete(key)
-					removed += 1
+	var expired: ?List[String] = .None
+	for key, entry in (*st).entries {
+		if ElapsedMsSince(nowMs, entry.lastSeenMs) >= expiry {
+			match expired {
+				.Some(xs) => xs.Push(key)
+				.None => {
+					let xs = List[String].WithCapacity(8)
+					xs.Push(key)
+					expired = .Some(xs)
 				}
 			}
-			.None => {}
 		}
-		i += 1
 	}
-	if removed > 0 {
-		(*st).expirations += removed
+	match expired {
+		.None => 0
+		.Some(xs) => {
+			var removed: I64 = 0
+			var i: I64 = 0
+			for i < xs.Len() {
+				if (*st).entries.Delete(xs[i]) {
+					removed += 1
+				}
+				i += 1
+			}
+			if removed > 0 {
+				(*st).expirations += removed
+			}
+			removed
+		}
 	}
-	removed
 }
 
 fun PruneOrEvictLocked(st: ^KeyedLimiterState, nowMs: I64) {
-	let expiry = (*st).expiryMs
-	let keys = (*st).entries.Keys()
-	if keys.Len() == 0 {
+	if (*st).entries.Len() == 0 {
 		return
 	}
-	var removed: I64 = 0
+	let expiry = (*st).expiryMs
+	var expired: ?List[String] = .None
 	var bestKey = ""
 	var bestSeen: I64 = 0
 	var haveBest = false
-	var i: I64 = 0
-	for i < keys.Len() {
-		let key = keys[i]
-		match (*st).entries.Get(key) {
-			.Some(entry) => {
-				if ElapsedMsSince(nowMs, entry.lastSeenMs) >= expiry {
-					_ = (*st).entries.Delete(key)
-					removed += 1
-				} else if !haveBest || entry.lastSeenMs < bestSeen || (entry.lastSeenMs == bestSeen && key < bestKey) {
-					haveBest = true
-					bestSeen = entry.lastSeenMs
-					bestKey = key
+	for key, entry in (*st).entries {
+		if ElapsedMsSince(nowMs, entry.lastSeenMs) >= expiry {
+			match expired {
+				.Some(xs) => xs.Push(key)
+				.None => {
+					let xs = List[String].WithCapacity(8)
+					xs.Push(key)
+					expired = .Some(xs)
 				}
 			}
-			.None => {}
+		} else if !haveBest || entry.lastSeenMs < bestSeen || (entry.lastSeenMs == bestSeen && key < bestKey) {
+			haveBest = true
+			bestSeen = entry.lastSeenMs
+			bestKey = key
 		}
-		i += 1
 	}
-	if removed > 0 {
-		(*st).expirations += removed
-		return
+	if let .Some(xs) = expired {
+		var removed: I64 = 0
+		var i: I64 = 0
+		for i < xs.Len() {
+			if (*st).entries.Delete(xs[i]) {
+				removed += 1
+			}
+			i += 1
+		}
+		if removed > 0 {
+			(*st).expirations += removed
+			return
+		}
 	}
 	if haveBest && (*st).entries.Delete(bestKey) {
 		(*st).evictions += 1
@@ -134,9 +151,6 @@ def KeyedLimiter {
 	pub fun AllowAt(self, key: String, nowMs: I64) -> Bool {
 		let state = self.state
 		LockKeyedLimiter(state)
-		defer {
-			UnlockKeyedLimiter(state)
-		}
 		let maxKeys = (*state).maxKeys
 		let expiry = (*state).expiryMs
 		var found: ?KeyEntry = .None
@@ -163,6 +177,7 @@ def KeyedLimiter {
 		let allowed = entry.window.AllowAt(nowMs)
 		entry.lastSeenMs = ClampNowMs(entry.lastSeenMs, nowMs)
 		(*state).entries.Set(key, entry)
+		UnlockKeyedLimiter(state)
 		allowed
 	}
 
@@ -170,51 +185,45 @@ def KeyedLimiter {
 	pub fun KeyCount(self) -> I64 {
 		let state = self.state
 		LockKeyedLimiter(state)
-		defer {
-			UnlockKeyedLimiter(state)
-		}
-		(*state).entries.Len()
+		let n = (*state).entries.Len()
+		UnlockKeyedLimiter(state)
+		n
 	}
 
 	/// Returns the total number of capacity-driven key evictions so far.
 	pub fun Evictions(self) -> I64 {
 		let state = self.state
 		LockKeyedLimiter(state)
-		defer {
-			UnlockKeyedLimiter(state)
-		}
-		(*state).evictions
+		let v = (*state).evictions
+		UnlockKeyedLimiter(state)
+		v
 	}
 
 	/// Returns the total number of idle-expired key removals so far.
 	pub fun Expirations(self) -> I64 {
 		let state = self.state
 		LockKeyedLimiter(state)
-		defer {
-			UnlockKeyedLimiter(state)
-		}
-		(*state).expirations
+		let v = (*state).expirations
+		UnlockKeyedLimiter(state)
+		v
 	}
 
 	/// Lazily removes all keys idle for at least `2 * windowMs` and returns how many were removed.
 	pub fun PruneAt(self, nowMs: I64) -> I64 {
 		let state = self.state
 		LockKeyedLimiter(state)
-		defer {
-			UnlockKeyedLimiter(state)
-		}
-		PruneExpiredLocked(state, nowMs)
+		let n = PruneExpiredLocked(state, nowMs)
+		UnlockKeyedLimiter(state)
+		n
 	}
 
 	/// Removes every tracked key (resets counters too).
 	pub fun Clear(self) {
 		let state = self.state
 		LockKeyedLimiter(state)
-		defer {
-			UnlockKeyedLimiter(state)
-		}
 		(*state).entries = Map[String, KeyEntry].New()
 		(*state).evictions = 0
 		(*state).expirations = 0
+		UnlockKeyedLimiter(state)
 	}
 }

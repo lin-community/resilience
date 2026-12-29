@@ -16,12 +16,12 @@ Pure-Lin, zero-dependency resilience primitives for Lin: deterministic retry/bac
 - **三态熔断器（`CircuitBreaker` / `CircuitBreakerCore`）**：
   - `Closed -> Open -> HalfOpen -> Closed/Open`，通过 `BreakerOptions` 配置 `failureThreshold`、`openDurationMs`、`halfOpenMaxProbes`（并发在途探测上限）、`successThreshold`。
   - 确定性 `AllowAt(nowMs)`、`RecordSuccessAt(nowMs)`、`RecordFailureAt(nowMs)`、`StateAt(nowMs)`；`StateAt` 在精确到期点惰性推进 `Open -> HalfOpen`。
-  - `CircuitBreakerCore` 为纯单线程值状态机；`CircuitBreaker` 用 `Channel[Bool]` 互斥包装。无参便捷入口（`Allow()`、`RecordSuccess()`、`RecordFailure()`、`State()`）统一使用单调时钟 `time.NowNanos() / 1_000_000`（不使用 `SystemTime`）；`*AtInstant(instant)` 变体相对创建时捕获的 `Instant` 计算。
+  - `CircuitBreakerCore` 为纯单线程值状态机；`CircuitBreaker` 使用自适应 `core.atomic.Bool` 自旋+让出锁保护（含 `!HAS_THREADS` 单线程回退）。无参便捷入口（`Allow()`、`RecordSuccess()`、`RecordFailure()`、`State()`）统一使用单调时钟 `time.NowNanos() / 1_000_000`（不使用 `SystemTime`）；`*AtInstant(instant)` 变体相对创建时捕获的 `Instant` 计算。
   - 时钟回拨时经过时间夹紧为 0，熔断器不会提前到期；极端时间戳安全饱和。
 - **限流器**：
   - `TokenBucket`（`New(ratePerSec: F64, burst: F64)`、`AllowAt(cost: F64, nowMs: I64)`、`WaitMsAt(cost: F64, nowMs: I64)`、`TokensAt(nowMs: I64)`、`ResetAt(nowMs: I64)`）：`F64` 令牌记账，有限值校验，突发容量封顶且回拨安全。
   - `SlidingWindow`（`New(limit: I64, windowMs: I64)`、`AllowAt(nowMs: I64) -> Bool`、`UsedAt(nowMs: I64) -> I64`、`ResetAt(nowMs: I64)`）：`O(1)` 双子窗近似滑动窗口，每次请求零分配，回拨安全夹紧。
-  - `KeyedLimiter`（`New(limit: I64, windowMs: I64, maxKeys: I64)`、`AllowAt(key: String, nowMs: I64) -> Bool`）：每键独立 `SlidingWindow`，由 `Channel[Bool]` 互斥保护，带 **`maxKeys` 硬上限**、空闲过期（`2 * windowMs`）惰性淘汰与满时最久未用键淘汰。伪造唯一键永远无法使内存突破 `maxKeys`。
+  - `KeyedLimiter`（`New(limit: I64, windowMs: I64, maxKeys: I64)`、`AllowAt(key: String, nowMs: I64) -> Bool`）：每键独立 `SlidingWindow`，由自适应 `core.atomic.Bool` 自旋+让出锁保护，带 **`maxKeys` 硬上限**、空闲过期（`2 * windowMs`）惰性淘汰与满时最久未用键淘汰。伪造唯一键永远无法使内存突破 `maxKeys`。
 - **并发舱壁（`Bulkhead`）**：
   - 基于 `Channel[Bool]` 的有界许可池（含面向 `wasm32-wasi` 的 `!HAS_THREADS` 单线程回退实现）：`New(maxConcurrent: I64)`、`TryAcquire()`、`AcquireTimeoutMs(timeoutMs)`、`Release()`、`Capacity()`、`Available()`、`InUse()`。
   - 许可数量严格等于 `maxConcurrent`，多余 `Release()` 在满池时被安全忽略。
@@ -34,11 +34,11 @@ Pure-Lin, zero-dependency resilience primitives for Lin: deterministic retry/bac
 
 ## 安装 / Installation
 
-包名 `resilience`（`0.1.4`），要求 Lin `>=0.22.0`，零依赖（无 `[dependencies]` 项、无 FFI、无 `unsafe`）。
+包名 `resilience`（`0.1.5`），要求 Lin `>=0.22.0-rc.1`，零依赖（无 `[dependencies]` 项、无 FFI、无 `unsafe`）。
 
 ```toml
 [dependencies]
-"lin-community/resilience" = "0.1.4"
+"lin-community/resilience" = "0.1.5"
 ```
 
 ## 快速开始 / Quick Start
@@ -190,25 +190,26 @@ pub fun Main() -> I64 {
 
 ## 性能基线（Performance Baselines）
 
-历史基线，使用隔离官方 `Lin 0.20.2` 在 `aarch64-macos` 实测（共享宿主机，数值随负载波动）：
+使用官方 `Lin 0.22.0-rc.1` 在 Apple M6（`aarch64-macos`）实测：
 
 ```bash
 lin bench . --samples 5 --time 200ms
 ```
 
-| 基准 | 中位数 | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchTokenBucketAllow` | 181.8 ns | 35.6% | 0 B | 0 |
-| `BenchSlidingWindowAllow` | 319.1 ns | 50.2% | 0 B | 0 |
-| `BenchCircuitBreakerAllow` | 1.2 µs | 41.4% | 0 B | 0 |
-| `BenchRetryDelayCalc` | 152.5 ns | 8.7% | 0 B | 0 |
+| 基准 | `0.1.4` 基线 | `0.1.5` | 加速比 | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|
+| `BenchCircuitBreakerAllow` | `107.0 ns` | **`30.6 ns`** | **3.50x** | `0 B` | `0` |
+| `BenchSlidingWindowAllow` | `45.0 ns` | **`35.3 ns`** | **1.27x** | `0 B` | `0` |
+| `BenchRetryDelayCalc` | `22.1 ns` | **`19.0 ns`** | **1.16x** | `0 B` | `0` |
+| `BenchTokenBucketAllow` | `25.2 ns` | **`24.9 ns`** | `1.01x` | `0 B` | `0` |
+| `BenchKeyedLimiterAllow` | `-` | **`200.4 ns`** | `-` | `0 B` | `0` |
 
 说明（诚实瓶颈分析，无任何压测特判/作弊）：
 
-- 四项基准均轮转多个预构建实例/样本，并通过 `b.Keep` 与累计 sink 消费结果；不存在输入特判、隐藏缓存或绕过校验。
-- `BenchTokenBucketAllow` 与 `BenchSlidingWindowAllow` 每次操作零分配（`O(1)` 数值状态）。
-- `BenchCircuitBreakerAllow` 主要耗时为每步状态机转换外层的 `Channel[Bool]` 互斥对（`<-` 接收 + `TrySend`），这是并发安全的必然代价；纯 `CircuitBreakerCore` 路径为零分配整数逻辑。
-- `BenchRetryDelayCalc` 轮转 Fixed / Linear / Exponential / FullJitter 样本；FullJitter 仅在启用时消耗注入的确定性 `Rng`。
+- 五项基准均轮转多个预构建实例/样本，并通过 `b.Keep` 与累计 sink 消费结果；不存在输入特判、隐藏缓存或绕过校验。
+- 五项核心操作均为 **`0 B / 0 allocs`**。
+- `CircuitBreaker` 与 `KeyedLimiter` 采用自适应 `core.atomic.Bool` 自旋+让出锁（32 次 `core.arch.SpinHint()` 后调用 `std.runtime.Yield()`），消除无竞争路径上的 `Channel[Bool]` 收发开销，同时在 `--race` 并发竞争下保持高速。
+- `SlidingWindow` 在 `(prev | remaining) <= 0x7FFFFFFF` 与单窗推进路径上消除 64 位硬件除法，`RetryPolicy.ComputeBaseDelayMs` 采用 O(1) 位移边界替代循环计算指数退避。
 
 ## 验证
 

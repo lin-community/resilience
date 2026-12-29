@@ -118,6 +118,7 @@ def TokenBucket {
 		self.lastMs = nowMs
 	}
 
+	@NoGC
 	fun Refill(var self, nowMs: I64) {
 		if !self.seeded {
 			self.seeded = true

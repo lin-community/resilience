@@ -289,6 +289,10 @@ fun RawDelayMs(backoff: BackoffKind, baseDelayMs: I64, maxDelayMs: I64, attempt:
 			if base == 0 {
 				return 0
 			}
+			if (a | base) <= 0x7FFFFFFF {
+				let d = a * base
+				return if d > cap { cap } else { d }
+			}
 			if a > cap / base {
 				return cap
 			}
@@ -304,19 +308,10 @@ fun RawDelayMs(backoff: BackoffKind, baseDelayMs: I64, maxDelayMs: I64, attempt:
 			if shift >= 30 {
 				return cap
 			}
-			var d = base
-			var left = shift
-			for left > 0 && d < cap {
-				if d > cap / 2 {
-					return cap
-				}
-				d = d * 2
-				left -= 1
-			}
-			if d < 0 {
+			if base > (cap >> shift) {
 				return cap
 			}
-			if d > cap { cap } else { d }
+			base << shift
 		}
 	}
 }

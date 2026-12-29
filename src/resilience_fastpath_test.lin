@@ -1,0 +1,75 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestRetryAndWindowFastPathBoundaries(t: ^testing.Test) {
+	// Exponential shift boundary: shift=29 exact, shift=30 caps immediately, no overflow.
+	let expPol = match RetryPolicy.Exponential(3, 10000000000, 40) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Exponential failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(expPol.ComputeBaseDelayMs(1), 3)
+	t.Equal(expPol.ComputeBaseDelayMs(30), 3 << 29)
+	t.Equal(expPol.ComputeBaseDelayMs(31), 10000000000)
+
+	// Linear boundary across 0x7FFFFFFF threshold without overflow.
+	let linPol = match RetryPolicy.New(.Linear, 2000000000, 5000000000, 10, 60000, false) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Linear failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(linPol.ComputeBaseDelayMs(1), 2000000000)
+	t.Equal(linPol.ComputeBaseDelayMs(2), 4000000000)
+	t.Equal(linPol.ComputeBaseDelayMs(3), 5000000000)
+
+	// SlidingWindow single-window vs multi-window jump & UsedAt parity.
+	var sw = match SlidingWindow.New(10, 1000) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("SlidingWindow.New failed: " + e.ToString())
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < 6 {
+		t.Assert(sw.AllowAt(100), "allow in first window")
+		i += 1
+	}
+	// Exact 1.5 windows later (t=1600): previousCount=6, remaining=500 -> floor(6*500/1000)=3.
+	t.Equal(sw.UsedAt(1600), 3)
+	// Exact 2.0 windows later (t=2100): previous counts cleared -> 0.
+	t.Equal(sw.UsedAt(2100), 0)
+	t.Assert(sw.AllowAt(1600), "allow after single-window advance")
+	t.Equal(sw.UsedAt(1600), 4)
+
+	// KeyedLimiter direct-iteration PruneAt & PruneOrEvictLocked with expired + unexpired mix.
+	let kl = match KeyedLimiter.New(5, 100, 3) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("KeyedLimiter.New failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(kl.AllowAt("k1", 0), "k1")
+	t.Assert(kl.AllowAt("k2", 100), "k2")
+	t.Assert(kl.AllowAt("k3", 150), "k3")
+	t.Equal(kl.KeyCount(), 3)
+	// At t=250 (expiry = 200ms): k1 is expired (250-0 >= 200), k2/k3 active; inserting k4 expires k1 without eviction.
+	t.Assert(kl.AllowAt("k4", 250), "k4 expires k1")
+	t.Equal(kl.KeyCount(), 3)
+	t.Equal(kl.Expirations(), 1)
+	t.Equal(kl.Evictions(), 0)
+	// At t=260: all 3 (k2@100, k3@150, k4@250) active; inserting k5 evicts oldest k2.
+	t.Assert(kl.AllowAt("k5", 260), "k5 evicts oldest")
+	t.Equal(kl.KeyCount(), 3)
+	t.Equal(kl.Evictions(), 1)
+	// PruneAt at t=1000 expires all 3.
+	t.Equal(kl.PruneAt(1000), 3)
+	t.Equal(kl.KeyCount(), 0)
+}

@@ -64,8 +64,29 @@ def SlidingWindow {
 	/// current window when the weighted estimate is below `limit`.
 	pub fun AllowAt(var self, nowMs: I64) -> Bool {
 		let eff = self.EffectiveNow(nowMs)
-		self.AdvanceWindow(eff)
-		if self.EstimatedCount(eff) >= self.limit {
+		let w = self.windowMs
+		var elapsed = ElapsedMsSince(eff, self.currentStartMs)
+		if elapsed >= w {
+			let rem = elapsed - w
+			if rem < w {
+				self.previousCount = self.currentCount
+				self.currentCount = 0
+				self.currentStartMs = eff - rem
+				elapsed = rem
+			} else {
+				self.previousCount = 0
+				self.currentCount = 0
+				let mod = elapsed % w
+				self.currentStartMs = eff - mod
+				elapsed = mod
+			}
+		}
+		let weighted = if self.previousCount > 0 {
+			WeightedPrev(self.previousCount, w - elapsed, w)
+		} else {
+			0
+		}
+		if SatAddNonNeg(self.currentCount, weighted) >= self.limit {
 			return false
 		}
 		self.currentCount += 1
@@ -74,10 +95,29 @@ def SlidingWindow {
 
 	/// Returns the weighted estimated count at `nowMs` without mutating state.
 	pub fun UsedAt(self, nowMs: I64) -> I64 {
-		var tmp = self
-		let eff = tmp.EffectiveNow(nowMs)
-		tmp.AdvanceWindow(eff)
-		tmp.EstimatedCount(eff)
+		if !self.seeded {
+			return 0
+		}
+		let eff = ClampNowMs(self.lastMs, nowMs)
+		let w = self.windowMs
+		let elapsed = ElapsedMsSince(eff, self.currentStartMs)
+		if elapsed < w {
+			let weighted = if self.previousCount > 0 {
+				WeightedPrev(self.previousCount, w - elapsed, w)
+			} else {
+				0
+			}
+			return SatAddNonNeg(self.currentCount, weighted)
+		}
+		let rem = elapsed - w
+		if rem < w {
+			return if self.currentCount > 0 {
+				WeightedPrev(self.currentCount, w - rem, w)
+			} else {
+				0
+			}
+		}
+		0
 	}
 
 	/// Resets the window to empty and seeds the clock at `nowMs`.
@@ -90,6 +130,7 @@ def SlidingWindow {
 	}
 
 	/// Seeds the clock and returns the monotonic-clamped effective timestamp.
+	@NoGC
 	fun EffectiveNow(var self, nowMs: I64) -> I64 {
 		if !self.seeded {
 			self.seeded = true
@@ -99,36 +140,10 @@ def SlidingWindow {
 			self.previousCount = 0
 			return nowMs
 		}
-		self.lastMs = ClampNowMs(self.lastMs, nowMs)
+		if nowMs > self.lastMs {
+			self.lastMs = nowMs
+		}
 		self.lastMs
-	}
-
-	fun AdvanceWindow(var self, nowMs: I64) {
-		let elapsed = ElapsedMsSince(nowMs, self.currentStartMs)
-		if elapsed < self.windowMs {
-			return
-		}
-		let windows = elapsed / self.windowMs
-		if windows >= 2 {
-			self.previousCount = 0
-		} else {
-			self.previousCount = self.currentCount
-		}
-		self.currentCount = 0
-		let rem = elapsed % self.windowMs
-		self.currentStartMs = nowMs - rem
-	}
-
-	/// Weighted estimate for the current position inside the current window.
-	@NoGC
-	fun EstimatedCount(self, nowMs: I64) -> I64 {
-		let elapsed = ElapsedMsSince(nowMs, self.currentStartMs)
-		if elapsed >= self.windowMs {
-			return 0
-		}
-		let remaining = self.windowMs - elapsed
-		let weighted = WeightedPrev(self.previousCount, remaining, self.windowMs)
-		SatAddNonNeg(self.currentCount, weighted)
 	}
 }
 
@@ -140,6 +155,9 @@ fun WeightedPrev(prev: I64, remaining: I64, windowMs: I64) -> I64 {
 	}
 	if remaining >= windowMs {
 		return prev
+	}
+	if (prev | remaining) <= 0x7FFFFFFF {
+		return prev * remaining / windowMs
 	}
 	if prev <= RES_I64_MAX / remaining {
 		return prev * remaining / windowMs

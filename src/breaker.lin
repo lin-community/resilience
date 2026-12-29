@@ -294,84 +294,72 @@ def CircuitBreaker {
 	pub fun StateAt(self, nowMs: I64) -> BreakerState {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
-		(*state).core.StateAt(nowMs)
+		let res = (*state).core.StateAt(nowMs)
+		UnlockBreaker(state)
+		res
 	}
 
 	/// Determines whether a call may proceed at deterministic `nowMs`.
 	pub fun AllowAt(self, nowMs: I64) -> Bool {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
-		(*state).core.AllowAt(nowMs)
+		let res = (*state).core.AllowAt(nowMs)
+		UnlockBreaker(state)
+		res
 	}
 
 	/// Records a success at deterministic `nowMs`.
 	pub fun RecordSuccessAt(self, nowMs: I64) {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
 		(*state).core.RecordSuccessAt(nowMs)
+		UnlockBreaker(state)
 	}
 
 	/// Records a failure at deterministic `nowMs`.
 	pub fun RecordFailureAt(self, nowMs: I64) {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
 		(*state).core.RecordFailureAt(nowMs)
+		UnlockBreaker(state)
 	}
 
 	/// Effective state at a `time.Instant` relative to the breaker's creation instant.
 	pub fun StateAtInstant(self, instant: time.Instant) -> BreakerState {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
 		let ms = InstantToMs(state, instant)
-		(*state).core.StateAt(ms)
+		let res = (*state).core.StateAt(ms)
+		UnlockBreaker(state)
+		res
 	}
 
 	/// Determines whether a call may proceed at a `time.Instant`.
 	pub fun AllowAtInstant(self, instant: time.Instant) -> Bool {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
 		let ms = InstantToMs(state, instant)
-		(*state).core.AllowAt(ms)
+		let res = (*state).core.AllowAt(ms)
+		UnlockBreaker(state)
+		res
 	}
 
 	/// Records a success at a `time.Instant`.
 	pub fun RecordSuccessAtInstant(self, instant: time.Instant) {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
 		let ms = InstantToMs(state, instant)
 		(*state).core.RecordSuccessAt(ms)
+		UnlockBreaker(state)
 	}
 
 	/// Records a failure at a `time.Instant`.
 	pub fun RecordFailureAtInstant(self, instant: time.Instant) {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
 		let ms = InstantToMs(state, instant)
 		(*state).core.RecordFailureAt(ms)
+		UnlockBreaker(state)
 	}
 
 	/// Records a success at the current monotonic clock (`time.NowNanos() / 1_000_000`).
@@ -398,9 +386,7 @@ def CircuitBreaker {
 	pub fun Reset(self) {
 		let state = self.state
 		LockBreaker(state)
-		defer {
-			UnlockBreaker(state)
-		}
 		(*state).core.Reset()
+		UnlockBreaker(state)
 	}
 }

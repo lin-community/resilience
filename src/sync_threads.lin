@@ -1,22 +1,36 @@
-//! Multi-threaded lock backed by a 1-slot `Channel[Bool]` semaphore.
+//! Multi-threaded adaptive spin+yield lock backed by `core.atomic.Bool`.
 @file:When(BuildTarget.HAS_THREADS)
 
+import core.arch
+import core.atomic
+import std.runtime
+
 struct ResLock {
-	sem: Channel[Bool]
+	locked: ^atomic.Bool
 }
 
 def ResLock {
 	fun New() -> ResLock {
-		let sem = Channel[Bool].New(1)
-		_ = sem.TrySend(true)
-		ResLock{ sem: sem }
+		ResLock{ locked: box atomic.Bool.New(false) }
 	}
 
 	fun Lock(self) {
-		_ = <-self.sem
+		let flag = self.locked
+		if !flag.CompareExchange(false, true) {
+			var spins: I64 = 0
+			for !flag.CompareExchange(false, true) {
+				if spins < 32 {
+					arch.SpinHint()
+					spins += 1
+				} else {
+					runtime.Yield()
+					spins = 0
+				}
+			}
+		}
 	}
 
 	fun Unlock(self) {
-		_ = self.sem.TrySend(true)
+		self.locked.Store(false)
 	}
 }
