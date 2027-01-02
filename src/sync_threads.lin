@@ -9,27 +9,34 @@ struct ResLock {
 	locked: ^atomic.Bool
 }
 
+@Cold
+fun LockContended(flag: ^atomic.Bool) {
+	var spins: I64 = 0
+	for !flag.CompareExchange(false, true) {
+		if spins < 32 {
+			arch.SpinHint()
+			spins += 1
+		} else {
+			runtime.Yield()
+			spins = 0
+		}
+	}
+}
+
 def ResLock {
 	fun New() -> ResLock {
 		ResLock{ locked: box atomic.Bool.New(false) }
 	}
 
+	@Inline
 	fun Lock(self) {
 		let flag = self.locked
 		if !flag.CompareExchange(false, true) {
-			var spins: I64 = 0
-			for !flag.CompareExchange(false, true) {
-				if spins < 32 {
-					arch.SpinHint()
-					spins += 1
-				} else {
-					runtime.Yield()
-					spins = 0
-				}
-			}
+			LockContended(flag)
 		}
 	}
 
+	@Inline
 	fun Unlock(self) {
 		self.locked.Store(false)
 	}

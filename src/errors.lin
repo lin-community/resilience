@@ -46,26 +46,31 @@ def ResilienceError {
 	}
 
 	/// Creates a `.InvalidConfig` error.
+	@Cold
 	pub fun InvalidConfig(message: String) -> ResilienceError {
 		ResilienceError{ kind: .InvalidConfig; message: message }
 	}
 
 	/// Creates a `.LimitExceeded` error.
+	@Cold
 	pub fun LimitExceeded(message: String) -> ResilienceError {
 		ResilienceError{ kind: .LimitExceeded; message: message }
 	}
 
 	/// Creates a `.CircuitOpen` error.
+	@Cold
 	pub fun CircuitOpen(message: String) -> ResilienceError {
 		ResilienceError{ kind: .CircuitOpen; message: message }
 	}
 
 	/// Creates a `.BulkheadFull` error.
+	@Cold
 	pub fun BulkheadFull(message: String) -> ResilienceError {
 		ResilienceError{ kind: .BulkheadFull; message: message }
 	}
 
 	/// Creates a `.Timeout` error.
+	@Cold
 	pub fun Timeout(message: String) -> ResilienceError {
 		ResilienceError{ kind: .Timeout; message: message }
 	}

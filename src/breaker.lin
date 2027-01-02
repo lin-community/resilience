@@ -8,6 +8,7 @@
 //!   `time.NowNanos() / 1_000_000` (never `SystemTime`);
 //! - explicit `time.Instant` convenience variants relative to the creation instant.
 
+import core.atomic
 import std.time
 
 /// Effective breaker state.
@@ -110,6 +111,7 @@ def CircuitBreakerCore {
 	/// `Closed` always allows. `Open` allows only after `openDurationMs` elapsed, which
 	/// transitions to `HalfOpen` and consumes one probe slot. `HalfOpen` allows while
 	/// in-flight probes are below `halfOpenMaxProbes`.
+	@Inline
 	pub fun AllowAt(var self, nowMs: I64) -> Bool {
 		self.AdvanceClock(nowMs)
 		if self.state == .Closed {
@@ -130,6 +132,7 @@ def CircuitBreakerCore {
 	/// In `Closed` this resets consecutive failures. In `HalfOpen` it releases one
 	/// probe slot and closes the breaker once `successThreshold` successes are reached.
 	/// Outcomes recorded while `Open` are ignored.
+	@Inline
 	pub fun RecordSuccessAt(var self, nowMs: I64) -> Unit {
 		if self.state == .Closed {
 			self.consecutiveFailures = 0
@@ -200,6 +203,7 @@ def CircuitBreakerCore {
 		self.halfOpenSuccesses = 0
 	}
 
+	@Cold
 	fun TripOpen(var self, nowMs: I64) {
 		self.state = .Open
 		self.openedAtMs = nowMs
@@ -207,6 +211,7 @@ def CircuitBreakerCore {
 		self.halfOpenSuccesses = 0
 	}
 
+	@Inline
 	fun AdvanceClock(var self, nowMs: I64) {
 		if self.state != .Open {
 			return
@@ -219,7 +224,32 @@ def CircuitBreakerCore {
 	}
 }
 
+// Fast-path atomic state codes for lock-free Closed reads/allows:
+// 0 = Closed with consecutiveFailures == 0
+// 1 = Closed with consecutiveFailures > 0
+// 2 = Open
+// 3 = HalfOpen
+const BREAKER_FAST_CLOSED_CLEAN: I64 = 0
+const BREAKER_FAST_CLOSED_DIRTY: I64 = 1
+const BREAKER_FAST_OPEN: I64 = 2
+const BREAKER_FAST_HALF_OPEN: I64 = 3
+
+@Inline
+@NoGC
+fun ComputeFastState(core: CircuitBreakerCore) -> I64 {
+	match core.state {
+		.Closed => if core.consecutiveFailures == 0 {
+			BREAKER_FAST_CLOSED_CLEAN
+		} else {
+			BREAKER_FAST_CLOSED_DIRTY
+		}
+		.Open => BREAKER_FAST_OPEN
+		.HalfOpen => BREAKER_FAST_HALF_OPEN
+	}
+}
+
 struct CircuitBreakerState {
+	fastState: atomic.I64
 	lock: ResLock
 	core: CircuitBreakerCore
 	origin: time.Instant
@@ -242,16 +272,24 @@ pub fun MonotonicNowMs() -> I64 {
 	time.NowNanos() / 1000000
 }
 
+@Inline
 fun LockBreaker(st: ^CircuitBreakerState) {
 	(*st).lock.Lock()
 }
 
+@Inline
 fun UnlockBreaker(st: ^CircuitBreakerState) {
 	(*st).lock.Unlock()
 }
 
+@Inline
+fun SyncFastState(st: ^CircuitBreakerState) {
+	(*st).fastState.Store(ComputeFastState((*st).core))
+}
+
 fun NewBreakerState(core: CircuitBreakerCore, origin: time.Instant) -> ^CircuitBreakerState {
 	box CircuitBreakerState{
+		fastState: atomic.I64.New(ComputeFastState(core))
 		lock: ResLock.New()
 		core: core
 		origin: origin
@@ -291,28 +329,61 @@ def CircuitBreaker {
 	}
 
 	/// Effective state at deterministic `nowMs`.
+	@Inline
 	pub fun StateAt(self, nowMs: I64) -> BreakerState {
+		let state = self.state
+		if (*state).fastState.Load() <= BREAKER_FAST_CLOSED_DIRTY {
+			return .Closed
+		}
+		self.StateAtSlow(nowMs)
+	}
+
+	@Cold
+	fun StateAtSlow(self, nowMs: I64) -> BreakerState {
 		let state = self.state
 		LockBreaker(state)
 		let res = (*state).core.StateAt(nowMs)
+		SyncFastState(state)
 		UnlockBreaker(state)
 		res
 	}
 
 	/// Determines whether a call may proceed at deterministic `nowMs`.
+	@Inline
 	pub fun AllowAt(self, nowMs: I64) -> Bool {
+		let state = self.state
+		if (*state).fastState.Load() <= BREAKER_FAST_CLOSED_DIRTY {
+			return true
+		}
+		self.AllowAtSlow(nowMs)
+	}
+
+	@Cold
+	fun AllowAtSlow(self, nowMs: I64) -> Bool {
 		let state = self.state
 		LockBreaker(state)
 		let res = (*state).core.AllowAt(nowMs)
+		SyncFastState(state)
 		UnlockBreaker(state)
 		res
 	}
 
 	/// Records a success at deterministic `nowMs`.
+	@Inline
 	pub fun RecordSuccessAt(self, nowMs: I64) {
+		let state = self.state
+		if (*state).fastState.Load() == BREAKER_FAST_CLOSED_CLEAN {
+			return
+		}
+		self.RecordSuccessAtSlow(nowMs)
+	}
+
+	@Cold
+	fun RecordSuccessAtSlow(self, nowMs: I64) {
 		let state = self.state
 		LockBreaker(state)
 		(*state).core.RecordSuccessAt(nowMs)
+		SyncFastState(state)
 		UnlockBreaker(state)
 	}
 
@@ -321,6 +392,7 @@ def CircuitBreaker {
 		let state = self.state
 		LockBreaker(state)
 		(*state).core.RecordFailureAt(nowMs)
+		SyncFastState(state)
 		UnlockBreaker(state)
 	}
 
@@ -330,6 +402,7 @@ def CircuitBreaker {
 		LockBreaker(state)
 		let ms = InstantToMs(state, instant)
 		let res = (*state).core.StateAt(ms)
+		SyncFastState(state)
 		UnlockBreaker(state)
 		res
 	}
@@ -340,6 +413,7 @@ def CircuitBreaker {
 		LockBreaker(state)
 		let ms = InstantToMs(state, instant)
 		let res = (*state).core.AllowAt(ms)
+		SyncFastState(state)
 		UnlockBreaker(state)
 		res
 	}
@@ -350,6 +424,7 @@ def CircuitBreaker {
 		LockBreaker(state)
 		let ms = InstantToMs(state, instant)
 		(*state).core.RecordSuccessAt(ms)
+		SyncFastState(state)
 		UnlockBreaker(state)
 	}
 
@@ -359,6 +434,7 @@ def CircuitBreaker {
 		LockBreaker(state)
 		let ms = InstantToMs(state, instant)
 		(*state).core.RecordFailureAt(ms)
+		SyncFastState(state)
 		UnlockBreaker(state)
 	}
 
@@ -387,6 +463,7 @@ def CircuitBreaker {
 		let state = self.state
 		LockBreaker(state)
 		(*state).core.Reset()
+		SyncFastState(state)
 		UnlockBreaker(state)
 	}
 }

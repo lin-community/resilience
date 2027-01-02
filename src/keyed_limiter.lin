@@ -2,10 +2,10 @@
 //!
 //! Public contract: `KeyedLimiter.New(limit, windowMs, maxKeys) -> ! ResilienceError`,
 //! `AllowAt(key, nowMs) -> Bool`. Each key owns a fixed-size `SlidingWindow`
-//! (four counters, O(1) memory) behind a `Channel[Bool]` mutex. A hard `maxKeys`
-//! cap plus lazy expiration (`keyTtlMs = 2 * windowMs`, lossless because a key
-//! idle for two full windows has zero sliding contribution) protects against
-//! memory exhaustion from forged unique keys.
+//! (four counters, O(1) memory) behind a lock. A hard `maxKeys` cap plus lazy
+//! expiration (`keyTtlMs = 2 * windowMs`, lossless because a key idle for two
+//! full windows has zero sliding contribution) protects against memory
+//! exhaustion from forged unique keys.
 
 struct KeyEntry {
 	window: SlidingWindow
@@ -18,7 +18,7 @@ struct KeyedLimiterState {
 	maxKeys: I64
 	expiryMs: I64
 	lock: ResLock
-	entries: Map[String, KeyEntry]
+	entries: Map[String, ^KeyEntry]
 	evictions: I64
 	expirations: I64
 }
@@ -28,23 +28,26 @@ pub struct KeyedLimiter {
 	state: ^KeyedLimiterState
 }
 
+@Inline
 fun LockKeyedLimiter(st: ^KeyedLimiterState) {
 	(*st).lock.Lock()
 }
 
+@Inline
 fun UnlockKeyedLimiter(st: ^KeyedLimiterState) {
 	(*st).lock.Unlock()
 }
 
-fun NewKeyEntryRaw(limit: I64, windowMs: I64, nowMs: I64) -> KeyEntry {
-	KeyEntry{ window: NewSlidingWindowRaw(limit, windowMs); lastSeenMs: nowMs }
+fun NewKeyEntryBox(limit: I64, windowMs: I64, nowMs: I64) -> ^KeyEntry {
+	box KeyEntry{ window: NewSlidingWindowRaw(limit, windowMs); lastSeenMs: nowMs }
 }
 
+@Cold
 fun PruneExpiredLocked(st: ^KeyedLimiterState, nowMs: I64) -> I64 {
 	let expiry = (*st).expiryMs
 	var expired: ?List[String] = .None
 	for key, entry in (*st).entries {
-		if ElapsedMsSince(nowMs, entry.lastSeenMs) >= expiry {
+		if ElapsedMsSince(nowMs, (*entry).lastSeenMs) >= expiry {
 			match expired {
 				.Some(xs) => xs.Push(key)
 				.None => {
@@ -74,6 +77,7 @@ fun PruneExpiredLocked(st: ^KeyedLimiterState, nowMs: I64) -> I64 {
 	}
 }
 
+@Cold
 fun PruneOrEvictLocked(st: ^KeyedLimiterState, nowMs: I64) {
 	if (*st).entries.Len() == 0 {
 		return
@@ -84,7 +88,8 @@ fun PruneOrEvictLocked(st: ^KeyedLimiterState, nowMs: I64) {
 	var bestSeen: I64 = 0
 	var haveBest = false
 	for key, entry in (*st).entries {
-		if ElapsedMsSince(nowMs, entry.lastSeenMs) >= expiry {
+		let seen = (*entry).lastSeenMs
+		if ElapsedMsSince(nowMs, seen) >= expiry {
 			match expired {
 				.Some(xs) => xs.Push(key)
 				.None => {
@@ -93,9 +98,9 @@ fun PruneOrEvictLocked(st: ^KeyedLimiterState, nowMs: I64) {
 					expired = .Some(xs)
 				}
 			}
-		} else if !haveBest || entry.lastSeenMs < bestSeen || (entry.lastSeenMs == bestSeen && key < bestKey) {
+		} else if !haveBest || seen < bestSeen || (seen == bestSeen && key < bestKey) {
 			haveBest = true
-			bestSeen = entry.lastSeenMs
+			bestSeen = seen
 			bestKey = key
 		}
 	}
@@ -118,6 +123,16 @@ fun PruneOrEvictLocked(st: ^KeyedLimiterState, nowMs: I64) {
 	}
 }
 
+@Cold
+fun InsertKeyEntryLocked(st: ^KeyedLimiterState, key: String, nowMs: I64) -> ^KeyEntry {
+	if (*st).entries.Len() >= (*st).maxKeys {
+		PruneOrEvictLocked(st, nowMs)
+	}
+	let entry = NewKeyEntryBox((*st).limit, (*st).windowMs, nowMs)
+	(*st).entries.Set(key, entry)
+	entry
+}
+
 def KeyedLimiter {
 	/// Validates `limit >= 1`, `windowMs >= 1`, `maxKeys >= 1` and builds an empty locked limiter.
 	pub fun New(limit: I64, windowMs: I64, maxKeys: I64) -> KeyedLimiter ! ResilienceError {
@@ -136,7 +151,7 @@ def KeyedLimiter {
 			maxKeys: maxKeys
 			expiryMs: SatMulNonNeg(windowMs, 2)
 			lock: ResLock.New()
-			entries: Map[String, KeyEntry].New()
+			entries: Map[String, ^KeyEntry].New()
 			evictions: 0
 			expirations: 0
 		}
@@ -151,32 +166,20 @@ def KeyedLimiter {
 	pub fun AllowAt(self, key: String, nowMs: I64) -> Bool {
 		let state = self.state
 		LockKeyedLimiter(state)
-		let maxKeys = (*state).maxKeys
 		let expiry = (*state).expiryMs
-		var found: ?KeyEntry = .None
-		match (*state).entries.Get(key) {
-			.Some(entry) => {
-				if ElapsedMsSince(nowMs, entry.lastSeenMs) >= expiry {
-					_ = (*state).entries.Delete(key)
+		let entry = match (*state).entries.Get(key) {
+			.Some(existing) => {
+				if ElapsedMsSince(nowMs, (*existing).lastSeenMs) >= expiry {
 					(*state).expirations += 1
-				} else {
-					found = .Some(entry)
+					(*existing).window = NewSlidingWindowRaw((*state).limit, (*state).windowMs)
+					(*existing).lastSeenMs = nowMs
 				}
+				existing
 			}
-			.None => {}
+			.None => InsertKeyEntryLocked(state, key, nowMs)
 		}
-		var entry = match found {
-			.Some(existing) => existing
-			.None => {
-				if (*state).entries.Len() >= maxKeys {
-					PruneOrEvictLocked(state, nowMs)
-				}
-				NewKeyEntryRaw((*state).limit, (*state).windowMs, nowMs)
-			}
-		}
-		let allowed = entry.window.AllowAt(nowMs)
-		entry.lastSeenMs = ClampNowMs(entry.lastSeenMs, nowMs)
-		(*state).entries.Set(key, entry)
+		let allowed = (*entry).window.AllowAt(nowMs)
+		(*entry).lastSeenMs = ClampNowMs((*entry).lastSeenMs, nowMs)
 		UnlockKeyedLimiter(state)
 		allowed
 	}
@@ -221,7 +224,7 @@ def KeyedLimiter {
 	pub fun Clear(self) {
 		let state = self.state
 		LockKeyedLimiter(state)
-		(*state).entries = Map[String, KeyEntry].New()
+		(*state).entries = Map[String, ^KeyEntry].New()
 		(*state).evictions = 0
 		(*state).expirations = 0
 		UnlockKeyedLimiter(state)
