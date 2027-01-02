@@ -1,6 +1,6 @@
 [package]
 name = "resilience"
-version = "0.1.7"
+version = "0.1.8"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin, zero-dependency resilience primitives: deterministic retry backoff with FullJitter, three-state circuit breaker, token-bucket and sliding-window rate limiters with bounded keyed limiter, and channel-based bulkhead."

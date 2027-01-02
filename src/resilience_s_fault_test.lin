@@ -1,0 +1,589 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.rand
+import std.runtime
+import std.testing
+import std.time
+
+struct HerdWorkerStats {
+	ok: Bool
+	acquired: I64
+	rejected: I64
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun UpdateMaxAtomic(maxCell: ^atomic.I64, val: I64) {
+	for true {
+		let cur = (*maxCell).Load()
+		if val <= cur {
+			return
+		}
+		if (*maxCell).CompareExchange(cur, val) {
+			return
+		}
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun WaitBarrier(counter: ^atomic.I64, expected: I64) {
+	_ = (*counter).FetchAdd(1)
+	for (*counter).Load() < expected {
+		runtime.Yield()
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun BulkheadHerdWorker(
+	id: I64,
+	rounds: I64,
+	cap: I64,
+	ready: ^atomic.I64,
+	go: ^atomic.Bool,
+	active: ^atomic.I64,
+	maxActive: ^atomic.I64,
+	bh: Bulkhead,
+) -> HerdWorkerStats {
+	_ = (*ready).FetchAdd(1)
+	for !(*go).Load() {
+		runtime.Yield()
+	}
+	var ok = true
+	var acquired: I64 = 0
+	var rejected: I64 = 0
+	var r: I64 = 0
+	for r < rounds {
+		let got = if r == 0 || (r + id) % 4 == 0 {
+			bh.TryAcquire()
+		} else if (r + id) % 5 == 0 {
+			bh.AcquireTimeoutMs(0)
+		} else {
+			bh.AcquireTimeoutMs(10)
+		}
+		if got {
+			acquired += 1
+			let cur = (*active).FetchAdd(1) + 1
+			UpdateMaxAtomic(maxActive, cur)
+			if cur > cap {
+				ok = false
+			}
+			if r < 4 {
+				time.SleepMillis(2)
+			} else {
+				runtime.Yield()
+			}
+			_ = (*active).FetchSub(1)
+			bh.Release()
+		} else {
+			rejected += 1
+			runtime.Yield()
+		}
+		r += 1
+	}
+	HerdWorkerStats{ ok: ok; acquired: acquired; rejected: rejected }
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestSFaultBulkheadThunderingHerdFairnessAndZeroLeak(t: ^testing.Test) {
+	let cap: I64 = 3
+	let workers: I64 = 12
+	let bh = match Bulkhead.New(cap) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("Bulkhead.New failed: " + e.ToString())
+			return
+		}
+	}
+	let ready = box atomic.I64.New(0)
+	let go = box atomic.Bool.New(false)
+	let active = box atomic.I64.New(0)
+	let maxActive = box atomic.I64.New(0)
+
+	let tasks: List[Task[HerdWorkerStats]] = []
+	var w: I64 = 0
+	for w < workers {
+		tasks.Push(spawn BulkheadHerdWorker(w, 25, cap, ready, go, active, maxActive, bh))
+		w += 1
+	}
+	for (*ready).Load() < workers {
+		runtime.Yield()
+	}
+	(*go).Store(true)
+
+	var allOk = true
+	var totalAcquired: I64 = 0
+	var totalRejected: I64 = 0
+	var workersServed: I64 = 0
+	for task in tasks {
+		let s = task.Join()
+		if !s.ok {
+			allOk = false
+		}
+		if s.acquired > 0 {
+			workersServed += 1
+		}
+		totalAcquired += s.acquired
+		totalRejected += s.rejected
+	}
+
+	t.Assert(allOk, "no worker ever observed active permits > capacity")
+	t.Assert((*maxActive).Load() <= cap, "peak concurrent holders never exceeded cap=3")
+	t.Equal((*maxActive).Load(), cap, "thundering herd reached full cap=3 saturation")
+	t.Assert(totalAcquired > 0, "bulkhead granted permits during herd")
+	t.Assert(totalRejected > 0, "bulkhead rejected excess concurrent demand")
+	t.Assert(workersServed >= 10, "fairness: contending workers acquired permits without starvation")
+	t.Equal((*active).Load(), 0, "zero active permit holders after herd")
+	t.Equal(bh.InUse(), 0, "bulkhead InUse == 0 (zero leak)")
+	t.Equal(bh.Available(), cap, "bulkhead Available == capacity")
+	t.Equal(bh.Capacity(), cap, "bulkhead Capacity unchanged")
+
+	// Post-herd exact permit count verification across TryAcquire and AcquireTimeoutMs edges.
+	t.Assert(bh.TryAcquire() && bh.TryAcquire() && bh.TryAcquire(), "acquire all 3 permits")
+	t.Assert(!bh.TryAcquire(), "4th TryAcquire rejected")
+	t.Assert(!bh.AcquireTimeoutMs(0), "AcquireTimeoutMs(0) fast-fails")
+	t.Assert(!bh.AcquireTimeoutMs(-5), "AcquireTimeoutMs(-5) fast-fails")
+	t.Equal(bh.InUse(), 3, "all 3 permits held")
+	bh.Release()
+	bh.Release()
+	bh.Release()
+	bh.Release()
+	t.Equal(bh.Available(), 3, "capacity clamped after over-release")
+	t.Equal(bh.InUse(), 0, "zero permits leaked")
+}
+
+struct BreakerPhaseStats {
+	ok: Bool
+	openAllows: I64
+	openRejects: I64
+	halfOpenFailAllows: I64
+	halfOpenRecoverAllows: I64
+	postClosedAllows: I64
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun BreakerContentionWorker(
+	workers: I64,
+	breaker: CircuitBreaker,
+	b1: ^atomic.I64,
+	b2: ^atomic.I64,
+	b3: ^atomic.I64,
+	b4: ^atomic.I64,
+	b5: ^atomic.I64,
+) -> BreakerPhaseStats {
+	var ok = true
+	var openAllows: I64 = 0
+	var openRejects: I64 = 0
+	var halfOpenFailAllows: I64 = 0
+	var halfOpenRecoverAllows: I64 = 0
+	var postClosedAllows: I64 = 0
+
+	// Phase 1: Concurrent failure burst at t=10000 trips Closed -> Open (threshold=4).
+	WaitBarrier(b1, workers)
+	if breaker.AllowAt(10000) {
+		breaker.RecordFailureAt(10000)
+	}
+	breaker.RecordFailureAt(10000)
+
+	// Phase 2: All workers hammer Open breaker before cooldown (openDurationMs=200 -> until 10200).
+	WaitBarrier(b2, workers)
+	var i: I64 = 0
+	for i < 25 {
+		if breaker.AllowAt(10100 + i) {
+			openAllows += 1
+			ok = false
+		} else {
+			openRejects += 1
+		}
+		i += 1
+	}
+
+	// Phase 3: HalfOpen at t=10200; admitted probes inject failure to re-trip Open.
+	WaitBarrier(b3, workers)
+	if breaker.AllowAt(10200) {
+		halfOpenFailAllows += 1
+		runtime.Yield()
+		breaker.RecordFailureAt(10210)
+	}
+	WaitBarrier(b4, workers)
+	if breaker.AllowAt(10350) {
+		ok = false
+	}
+
+	// Phase 4: Refreshed deadline (10210 + 200 = 10410); contending probes recover to Closed.
+	WaitBarrier(b5, workers)
+	var attempt: I64 = 0
+	for attempt < 16 {
+		if breaker.AllowAt(10410 + attempt) {
+			halfOpenRecoverAllows += 1
+			breaker.RecordSuccessAt(10410 + attempt)
+		} else {
+			runtime.Yield()
+		}
+		attempt += 1
+	}
+	if breaker.AllowAt(10500) {
+		postClosedAllows += 1
+		breaker.RecordSuccessAt(10500)
+	} else {
+		ok = false
+	}
+
+	BreakerPhaseStats{
+		ok: ok
+		openAllows: openAllows
+		openRejects: openRejects
+		halfOpenFailAllows: halfOpenFailAllows
+		halfOpenRecoverAllows: halfOpenRecoverAllows
+		postClosedAllows: postClosedAllows
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestSFaultBreakerFullCycleUnderContention(t: ^testing.Test) {
+	// Part A: Deterministic golden cycle (Closed -> Open -> HalfOpen fail re-trip -> HalfOpen recover -> Closed).
+	let g = ExpectOkBreaker(
+		t,
+		CircuitBreaker.New(BreakerOptions{
+			failureThreshold: 3
+			openDurationMs: 500
+			halfOpenMaxProbes: 2
+			successThreshold: 2
+		}),
+		"golden cycle breaker",
+	)
+	t.Equal(g.StateAt(1000).ToString(), "Closed", "starts Closed")
+	g.RecordFailureAt(1000)
+	g.RecordFailureAt(1000)
+	g.RecordSuccessAt(1001)
+	g.RecordFailureAt(1002)
+	g.RecordFailureAt(1003)
+	t.Equal(g.StateAt(1003).ToString(), "Closed", "success reset streak")
+	g.RecordFailureAt(1004)
+	t.Equal(g.StateAt(1004).ToString(), "Open", "3rd consecutive failure trips Open")
+	t.Assert(!g.AllowAt(900) && !g.AllowAt(1503), "rollback and pre-deadline rejected while Open")
+
+	// HalfOpen at exact deadline 1004 + 500 = 1504; probe failure re-trips with deadline 2010.
+	t.Assert(g.AllowAt(1504) && g.AllowAt(1505), "2 HalfOpen probes admitted")
+	t.Assert(!g.AllowAt(1506), "3rd probe rejected at halfOpenMaxProbes=2")
+	g.RecordFailureAt(1510)
+	t.Equal(g.StateAt(1510).ToString(), "Open", "HalfOpen probe failure re-trips Open")
+	t.Assert(!g.AllowAt(2009), "rejected 1ms before refreshed deadline")
+
+	// Second HalfOpen window at t=2010 recovers after 2 successes.
+	t.Assert(g.AllowAt(2010) && g.AllowAt(2011), "recovery probes admitted")
+	g.RecordSuccessAt(2012)
+	t.Equal(g.StateAt(2012).ToString(), "HalfOpen", "1/2 successes stays HalfOpen")
+	g.RecordSuccessAt(2013)
+	t.Equal(g.StateAt(2013).ToString(), "Closed", "2/2 successes recovers to Closed")
+	t.Assert(g.AllowAt(2014), "Closed accepts traffic after recovery")
+
+	// Part B: 8-worker concurrent contention across all 4 phases.
+	let workers: I64 = 8
+	let cb = ExpectOkBreaker(
+		t,
+		CircuitBreaker.New(BreakerOptions{
+			failureThreshold: 4
+			openDurationMs: 200
+			halfOpenMaxProbes: 2
+			successThreshold: 2
+		}),
+		"concurrent cycle breaker",
+	)
+	let b1 = box atomic.I64.New(0)
+	let b2 = box atomic.I64.New(0)
+	let b3 = box atomic.I64.New(0)
+	let b4 = box atomic.I64.New(0)
+	let b5 = box atomic.I64.New(0)
+	let tasks: List[Task[BreakerPhaseStats]] = []
+	var w: I64 = 0
+	for w < workers {
+		tasks.Push(spawn BreakerContentionWorker(workers, cb, b1, b2, b3, b4, b5))
+		w += 1
+	}
+	var allOk = true
+	var openAllows: I64 = 0
+	var openRejects: I64 = 0
+	var halfOpenFailAllows: I64 = 0
+	var halfOpenRecoverAllows: I64 = 0
+	var postClosedAllows: I64 = 0
+	for task in tasks {
+		let s = task.Join()
+		if !s.ok {
+			allOk = false
+		}
+		openAllows += s.openAllows
+		openRejects += s.openRejects
+		halfOpenFailAllows += s.halfOpenFailAllows
+		halfOpenRecoverAllows += s.halfOpenRecoverAllows
+		postClosedAllows += s.postClosedAllows
+	}
+	t.Assert(allOk, "all 8 breaker contention workers observed strictly valid state transitions")
+	t.Equal(openAllows, 0, "zero allows while breaker Open")
+	t.Equal(openRejects, workers * 25, "all 200 Open-phase calls rejected")
+	t.Assert(halfOpenFailAllows >= 1 && halfOpenFailAllows <= 2, "HalfOpen failure wave within halfOpenMaxProbes=2")
+	t.Assert(halfOpenRecoverAllows >= 2, "HalfOpen recovery admitted >= successThreshold probes")
+	t.Equal(postClosedAllows, workers, "all 8 workers succeeded after full recovery")
+	t.Equal(cb.StateAt(10600).ToString(), "Closed", "breaker remains Closed after recovery")
+}
+
+struct KeyFloodStats {
+	ok: Bool
+	allowed: I64
+	denied: I64
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun AdversarialKeyFloodWorker(id: I64, iters: I64, maxKeys: I64, kl: KeyedLimiter) -> KeyFloodStats {
+	var ok = true
+	var allowed: I64 = 0
+	var denied: I64 = 0
+	var i: I64 = 0
+	for i < iters {
+		let nowMs = 1000 + i * 4
+		if kl.AllowAt("adv-" + id.ToString() + "-" + i.ToString(), nowMs) {
+			allowed += 1
+		} else {
+			denied += 1
+		}
+		if kl.KeyCount() > maxKeys {
+			ok = false
+		}
+		i += 1
+	}
+	KeyFloodStats{ ok: ok; allowed: allowed; denied: denied }
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun HotKeyQuotaWorker(id: I64, iters: I64, kl: KeyedLimiter) -> KeyFloodStats {
+	var ok = true
+	var allowed: I64 = 0
+	var denied: I64 = 0
+	var i: I64 = 0
+	for i < iters {
+		let key = if (i + id) % 2 == 0 { "hot-0" } else { "hot-1" }
+		if kl.AllowAt(key, 5000) {
+			allowed += 1
+		} else {
+			denied += 1
+		}
+		if kl.KeyCount() > 16 {
+			ok = false
+		}
+		i += 1
+	}
+	KeyFloodStats{ ok: ok; allowed: allowed; denied: denied }
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestSFaultRateLimitersBurstSteadyAndAdversarialEviction(t: ^testing.Test) {
+	// Part A: TokenBucket burst clamp, rollback safety, steady refill, WaitMsAt, LimitExceeded.
+	var tb = ExpectOkTokenBucket(t, TokenBucket.New(10.0, 5.0), "burst clamp bucket")
+	var k: I64 = 0
+	for k < 5 {
+		t.Assert(ExpectOkBool(t, tb.AllowAt(1.0, 1000), "burst allow"), "burst unit allowed")
+		k += 1
+	}
+	t.Assert(!ExpectOkBool(t, tb.AllowAt(1.0, 1000), "post-burst deny"), "6th burst unit rejected")
+	t.Equal(ExpectOkWait(t, tb.WaitMsAt(1.0, 1000), "wait 1 token"), 100, "exact 100ms wait at 10 tok/s")
+	ExpectErrKind(t, tb.AllowAt(5.01, 1000), .LimitExceeded, "cost > burst")
+	t.Assert(tb.TokensAt(100000) == 5.0, "idle refill clamped strictly to burst")
+	var now: I64 = 1100
+	var step: I64 = 0
+	for step < 30 {
+		t.Assert(ExpectOkBool(t, tb.AllowAt(1.0, now), "steady refill"), "steady token available")
+		t.Assert(!ExpectOkBool(t, tb.AllowAt(1.0, now - 500), "rollback deny"), "rollback never refills")
+		now += 100
+		step += 1
+	}
+
+	// Part B: SlidingWindow burst clamp, weighted decay, rollback safety, and steady refill.
+	var sw = ExpectOkSlidingWindow(t, SlidingWindow.New(4, 100), "sliding golden")
+	t.Assert(sw.AllowAt(0) && sw.AllowAt(10) && sw.AllowAt(20) && sw.AllowAt(30), "4 burst allows")
+	t.Assert(!sw.AllowAt(50), "burst clamped at limit=4")
+	t.Equal(sw.UsedAt(125), 3, "75% weight = 3")
+	t.Assert(sw.AllowAt(125) && !sw.AllowAt(125), "admits 1 at 75% weight then clamps")
+	t.Equal(sw.UsedAt(150), 3, "50% weight + cur = 3")
+	t.Assert(sw.AllowAt(150) && !sw.AllowAt(100), "admits 1 at 50% weight; rollback blocked")
+	t.Equal(sw.UsedAt(400), 0, "clears after >= 2 windows idle")
+
+	// Part C: Concurrent adversarial 2000-key flood on KeyedLimiter under --race.
+	let maxKeys: I64 = 16
+	let kl = ExpectOkKeyed(t, KeyedLimiter.New(5, 100, maxKeys), "adversarial flood limiter")
+	// Seed stale keys at t=0 so the flood at t>=1000 deterministically exercises both idle expiration and capacity eviction.
+	t.Assert(kl.AllowAt("stale-0", 0) && kl.AllowAt("stale-1", 0), "seed stale keys")
+	let floodTasks: List[Task[KeyFloodStats]] = []
+	var w: I64 = 0
+	for w < 8 {
+		floodTasks.Push(spawn AdversarialKeyFloodWorker(w, 250, maxKeys, kl))
+		w += 1
+	}
+	var floodOk = true
+	var floodAllowed: I64 = 0
+	for task in floodTasks {
+		let s = task.Join()
+		if !s.ok {
+			floodOk = false
+		}
+		floodAllowed += s.allowed
+	}
+	t.Assert(floodOk && kl.KeyCount() <= maxKeys, "KeyCount bounded by maxKeys=16 under 2000-key flood")
+	t.Assert(kl.Evictions() > 0 && kl.Expirations() > 0, "both eviction and idle expiration exercised")
+	t.Equal(floodAllowed, 8 * 250, "each forged unique key got its first slot")
+	let beforePrune = kl.KeyCount()
+	t.Equal(kl.PruneAt(100000), beforePrune, "PruneAt sweeps all remaining idle keys")
+	t.Equal(kl.KeyCount(), 0, "KeyCount == 0 after full prune")
+
+	// Part D: Concurrent hot-key quota conservation under 8-way contention.
+	let hotKl = ExpectOkKeyed(t, KeyedLimiter.New(50, 10000, 16), "hot key limiter")
+	let hotTasks: List[Task[KeyFloodStats]] = []
+	w = 0
+	for w < 8 {
+		hotTasks.Push(spawn HotKeyQuotaWorker(w, 60, hotKl))
+		w += 1
+	}
+	var hotAllowed: I64 = 0
+	var hotDenied: I64 = 0
+	for task in hotTasks {
+		let s = task.Join()
+		t.Assert(s.ok, "hot key worker stayed within maxKeys")
+		hotAllowed += s.allowed
+		hotDenied += s.denied
+	}
+	t.Equal(hotAllowed, 100, "exact quota conservation: 2 hot keys x 50 = 100")
+	t.Equal(hotDenied, 8 * 60 - 100, "exact rejection count")
+}
+
+@Test
+fun TestSFaultRetryBackoffBudgetAndFastAbort(t: ^testing.Test) {
+	// 1. Deterministic FullJitter repeatability & non-degenerate spread.
+	let fj = ExpectOkPolicy(t, RetryPolicy.FullJitter(100, 1600, 8, 20000), "full jitter")
+	var rngA = rand.Rng.FromSeed(0xC0FFEE1234u64)
+	var rngB = rand.Rng.FromSeed(0xC0FFEE1234u64)
+	var distinct: I64 = 0
+	var prev: I64 = -1
+	var step: I64 = 1
+	for step <= 16 {
+		let a = fj.NextDelayMs(step, var rngA)
+		let b = fj.NextDelayMs(step, var rngB)
+		t.Equal(a, b, "same seed yields identical FullJitter delay")
+		t.Assert(a >= 0 && a <= fj.ComputeBaseDelayMs(step), "FullJitter delay in [0, rawDelay]")
+		if a != prev {
+			distinct += 1
+			prev = a
+		}
+		step += 1
+	}
+	t.Assert(distinct >= 5, "FullJitter produces varied delays")
+
+	// 2. maxAttempts exhaustion with golden exponential delays [50, 100, 200, 400].
+	let expPol = ExpectOkPolicy(t, RetryPolicy.New(.Exponential, 50, 1000, 5, 10000, false), "exhaust policy")
+	var rng1 = rand.Rng.FromSeed(1u64)
+	let calls1 = box (0 as I64)
+	let delays1: List[I64] = []
+	let r1 = Retry[I64, ResilienceError](
+		expPol,
+		var rng1,
+		(_a: I64) => {
+			*calls1 = *calls1 + 1
+			.Err(ResilienceError.Timeout("downstream timeout"))
+		},
+		(e: ResilienceError) => e.kind == .Timeout,
+		(d: I64) => { delays1.Push(d) },
+	)
+	ExpectErrKind(t, r1, .Timeout, "maxAttempts exhausted returns last error")
+	t.Equal(*calls1, 5, "executed exact maxAttempts=5")
+	t.Equal(delays1.Len(), 4, "4 backoffs")
+	t.Equal(delays1[0], 50, "backoff 1")
+	t.Equal(delays1[1], 100, "backoff 2")
+	t.Equal(delays1[2], 200, "backoff 3")
+	t.Equal(delays1[3], 400, "backoff 4")
+
+	// 3. maxElapsedMs timeout-budget early cancellation (100+200=300; next 400 > remaining 50).
+	let budgetPol = ExpectOkPolicy(t, RetryPolicy.New(.Exponential, 100, 1000, 10, 350, false), "budget policy")
+	var rng2 = rand.Rng.FromSeed(2u64)
+	let calls2 = box (0 as I64)
+	let totalBackoff = box (0 as I64)
+	let r2 = Retry[I64, ResilienceError](
+		budgetPol,
+		var rng2,
+		(_a: I64) => {
+			*calls2 = *calls2 + 1
+			.Err(ResilienceError.Timeout("slow upstream"))
+		},
+		(e: ResilienceError) => e.kind == .Timeout,
+		(d: I64) => {
+			*totalBackoff = *totalBackoff + d
+		},
+	)
+	ExpectErrKind(t, r2, .Timeout, "budget-cancelled retry returns timeout")
+	t.Equal(*calls2, 3, "cancelled at attempt 3 before maxAttempts=10")
+	t.Equal(*totalBackoff, 300, "accumulated backoff 300 <= 350ms")
+
+	// 4. Non-retryable fast-abort on attempt 1 and mid-sequence on attempt 2.
+	var rng3 = rand.Rng.FromSeed(3u64)
+	let calls3 = box (0 as I64)
+	let backoffs3 = box (0 as I64)
+	let r3 = Retry[I64, ResilienceError](
+		expPol,
+		var rng3,
+		(_a: I64) => {
+			*calls3 = *calls3 + 1
+			.Err(ResilienceError.InvalidConfig("bad request"))
+		},
+		(e: ResilienceError) => e.kind == .Timeout,
+		(_d: I64) => {
+			*backoffs3 = *backoffs3 + 1
+		},
+	)
+	ExpectErrKind(t, r3, .InvalidConfig, "attempt 1 non-retryable fast-abort")
+	t.Equal(*calls3, 1, "stopped after 1 attempt")
+	t.Equal(*backoffs3, 0, "zero backoffs")
+
+	var rng4 = rand.Rng.FromSeed(4u64)
+	let calls4 = box (0 as I64)
+	let backoffs4 = box (0 as I64)
+	let r4 = Retry[I64, ResilienceError](
+		expPol,
+		var rng4,
+		(a: I64) => {
+			*calls4 = *calls4 + 1
+			if a == 1 {
+				.Err(ResilienceError.Timeout("transient"))
+			} else {
+				.Err(ResilienceError.CircuitOpen("breaker tripped"))
+			}
+		},
+		(e: ResilienceError) => e.kind == .Timeout,
+		(_d: I64) => {
+			*backoffs4 = *backoffs4 + 1
+		},
+	)
+	ExpectErrKind(t, r4, .CircuitOpen, "mid-sequence non-retryable fast-abort")
+	t.Equal(*calls4, 2, "aborted on attempt 2")
+	t.Equal(*backoffs4, 1, "1 backoff before abort")
+
+	// 5. Recovery on final allowed attempt.
+	var rng5 = rand.Rng.FromSeed(5u64)
+	let backoffs5 = box (0 as I64)
+	let r5 = Retry[I64, ResilienceError](
+		expPol,
+		var rng5,
+		(a: I64) => if a < 5 {
+			.Err(ResilienceError.Timeout("transient"))
+		} else {
+			.Ok(200)
+		},
+		(e: ResilienceError) => e.kind == .Timeout,
+		(_d: I64) => {
+			*backoffs5 = *backoffs5 + 1
+		},
+	)
+	match r5 {
+		.Ok(v) => t.Equal(v, 200, "recovered on 5th attempt")
+		.Err(e) => t.Fail("expected recovery Ok(200), got: " + e.ToString())
+	}
+	t.Equal(*backoffs5, 4, "4 backoffs before final recovery")
+}

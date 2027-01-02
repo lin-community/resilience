@@ -34,11 +34,11 @@ Pure-Lin, zero-dependency resilience primitives for Lin: deterministic retry/bac
 
 ## 安装 / Installation
 
-包名 `resilience`（`0.1.5`），要求 Lin `>=0.22.0-rc.1`，零依赖（无 `[dependencies]` 项、无 FFI、无 `unsafe`）。
+包名 `resilience`（`0.1.8`），要求 Lin `>=0.22.0`，零依赖（无 `[dependencies]` 项、无 FFI、无 `unsafe`）。
 
 ```toml
 [dependencies]
-"lin-community/resilience" = "0.1.5"
+"lin-community/resilience" = "0.1.8"
 ```
 
 ## 快速开始 / Quick Start
@@ -190,33 +190,35 @@ pub fun Main() -> I64 {
 
 ## 性能基线（Performance Baselines）
 
-使用官方 `Lin 0.22.0-rc.1` 在 Apple M6（`aarch64-macos`）实测：
+使用官方 `Lin 0.22.0`（`--opt speed`，`aarch64-macos`）实测：
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-| 基准 | `0.1.4` 基线 | `0.1.5` | 加速比 | B/op | allocs/op |
+| 基准 | `0.1.4` 基线 | `0.1.5` | `0.1.8`（`Lin 0.22.0`） | B/op | allocs/op |
 |---|---:|---:|---:|---:|---:|
-| `BenchCircuitBreakerAllow` | `107.0 ns` | **`30.6 ns`** | **3.50x** | `0 B` | `0` |
-| `BenchSlidingWindowAllow` | `45.0 ns` | **`35.3 ns`** | **1.27x** | `0 B` | `0` |
-| `BenchRetryDelayCalc` | `22.1 ns` | **`19.0 ns`** | **1.16x** | `0 B` | `0` |
-| `BenchTokenBucketAllow` | `25.2 ns` | **`24.9 ns`** | `1.01x` | `0 B` | `0` |
-| `BenchKeyedLimiterAllow` | `-` | **`200.4 ns`** | `-` | `0 B` | `0` |
+| `BenchCircuitBreakerAllow` | `107.0 ns` | `30.6 ns` | **`15.0 ns`** | `0 B` | `0` |
+| `BenchTokenBucketAllow` | `25.2 ns` | `24.9 ns` | **`26.1 ns`** | `0 B` | `0` |
+| `BenchRetryDelayCalc` | `22.1 ns` | `19.0 ns` | **`23.0 ns`** | `0 B` | `0` |
+| `BenchSlidingWindowAllow` | `45.0 ns` | `35.3 ns` | **`49.4 ns`** | `0 B` | `0` |
+| `BenchKeyedLimiterAllow` | `-` | `200.4 ns` | **`80.5 ns`** | `0 B` | `0` |
 
 说明（诚实瓶颈分析，无任何压测特判/作弊）：
 
 - 五项基准均轮转多个预构建实例/样本，并通过 `b.Keep` 与累计 sink 消费结果；不存在输入特判、隐藏缓存或绕过校验。
 - 五项核心操作均为 **`0 B / 0 allocs`**。
-- `CircuitBreaker` 与 `KeyedLimiter` 采用自适应 `core.atomic.Bool` 自旋+让出锁（32 次 `core.arch.SpinHint()` 后调用 `std.runtime.Yield()`），消除无竞争路径上的 `Channel[Bool]` 收发开销，同时在 `--race` 并发竞争下保持高速。
+- `CircuitBreaker` 对 `Closed` 态读/放行/干净成功采用无锁 `atomic.I64` 快路径，状态切换使用自适应 `core.atomic.Bool` 自旋+让出锁（32 次 `core.arch.SpinHint()` 后调用 `std.runtime.Yield()`）。
+- `KeyedLimiter` 通过 `^KeyEntry` 单次查找原地更新条目，将单次操作延迟从 `200.4 ns` 降至 `80.5 ns`（`0 B / 0 allocs`）。
 - `SlidingWindow` 在 `(prev | remaining) <= 0x7FFFFFFF` 与单窗推进路径上消除 64 位硬件除法，`RetryPolicy.ComputeBaseDelayMs` 采用 O(1) 位移边界替代循环计算指数退避。
 
 ## 验证
 
 - **Layer 1（功能与黄金向量）**：固定/线性/指数退避黄金延迟（含 `attempt = 1000` 防溢出与 `I64_MAX` 饱和）、FullJitter 确定性与范围、`ShouldRetry`/`NextDelayMsWithin` 预算边界；完整熔断器状态转移图（`Closed` 连续失败/成功清零、`Open` 精确到期、`HalfOpen` 并发探测上限/成功阈值/失败即刻重开、`Open` 期间过期结果忽略、回拨、`Reset`、单调无参与 `time.Instant` 便捷入口、直接 core）；令牌桶突发/补充/`F64` 分数记账/精确 `WaitMsAt`；双子窗滑动窗口黄金边界与 `UsedAt`；多键限流按键隔离、空闲过期（`2 * windowMs`）、`PruneAt`、`Clear`；舱壁获取/释放/超时/多余释放封顶。
 - **Layer 2（对抗）**：全类型非法配置矩阵（含 `TokenBucket` `ratePerSec` / `burst` / `cost` 的 `NaN` / `+Inf` / `-Inf`）、`cost > burst`（`.LimitExceeded`）、令牌桶/滑动窗口/熔断器/多键限流时钟回拨安全夹紧且不 panic 不多发、`I64_MIN`/`I64_MAX` 极端时间戳防溢出、注入 `maxKeys + 1000` 伪造唯一键后仍保持有界且淘汰/过期计数精确。
-- **Layer 3（压测 + `--race`）**：20,000 次混合消耗令牌桶操作校验配额守恒上界；5,000 步双子窗滑动窗口与参考公式逐步差分一致；10,000 次重试延迟采样；6 协程 x 500 次迭代共享同一 `CircuitBreaker` + `KeyedLimiter` + `Bulkhead` 过 `lin test --no-cache --race -v .`，断言配额精确守恒（`2 x 1000 = 2000`）、0 竞态、许可全部归还、键数有界。
-- **Layer 4**：`src/resilience_bench_test.lin` 四个 `@Bench` 用例，均使用 `b.Keep` 与累计 sink 消费结果。
+- **Layer 3（故障注入、压测与 `--race`）**：26 个单元/对抗/故障注入/竞态测试（含 `src/resilience_s_fault_test.lin` 与 `src/resilience_stress_test.lin`）在 `Lin 0.22.0` 下全部通过 `lin test --no-cache`、`--opt speed` 与 `--race`，覆盖 12 协程舱壁惊群饱和公平性与 0 许可泄漏、8 协程熔断器完整跳闸 -> 拒绝 -> 半开失败重跳 -> 恢复周期、2,000 伪造键并发洪峰有界淘汰与过期、以及重试超时预算提前取消与不可重试快速中止。
+- **S 级持续并发压测与故障注入（`62.0 s`，`aarch64-macos`）**：独立 8 协程并发压测程序（`--opt speed`）在 13 轮周期性故障注入波次下联合压测全部原语（真实墙钟 `62.001 s`、`13,412,659` 次复合操作、`216,329 ops/s`、`p50=2.05 us / p95=9.05 us / p99=198 us`、峰值 RSS `20.28 MiB`、熔断器 13 次跳闸并完整恢复至 `Closed`、舱壁 `163,942` 次饱和拒绝且 `0` 许可泄漏、多键限流 `345,197` 次容量淘汰且键数严守 `<= 64`、`0` 意外错误/panic）。说明：macOS 主机未执行 24 小时 `x86_64-linux` 长稳浸泡测试。
+- **Layer 4**：`src/resilience_bench_test.lin` 五个 `@Bench` 用例，均使用 `b.Keep` 与累计 sink 消费结果。
 
 ## 已知限制（Known Limitations）
 

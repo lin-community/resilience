@@ -34,11 +34,11 @@ Pure-Lin, zero-dependency resilience primitives for the [Lin](https://github.com
 
 ## Installation / 安装
 
-The package is named `resilience` (`0.1.5`), requires Lin `>=0.22.0-rc.1`, and has zero dependencies (no `[dependencies]` entries, no FFI, no `unsafe`).
+The package is named `resilience` (`0.1.8`), requires Lin `>=0.22.0`, and has zero dependencies (no `[dependencies]` entries, no FFI, no `unsafe`).
 
 ```toml
 [dependencies]
-"lin-community/resilience" = "0.1.5"
+"lin-community/resilience" = "0.1.8"
 ```
 
 ## Quick Start / 快速开始
@@ -190,33 +190,35 @@ pub fun Main() -> I64 {
 
 ## Performance Baselines
 
-Measured with official `Lin 0.22.0-rc.1` on Apple M6 (`aarch64-macos`):
+Measured with official `Lin 0.22.0` (`--opt speed`, `aarch64-macos`):
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-| Benchmark | `0.1.4` Baseline | `0.1.5` | Speedup | B/op | allocs/op |
+| Benchmark | `0.1.4` Baseline | `0.1.5` | `0.1.8` (`Lin 0.22.0`) | B/op | allocs/op |
 |---|---:|---:|---:|---:|---:|
-| `BenchCircuitBreakerAllow` | `107.0 ns` | **`30.6 ns`** | **3.50x** | `0 B` | `0` |
-| `BenchSlidingWindowAllow` | `45.0 ns` | **`35.3 ns`** | **1.27x** | `0 B` | `0` |
-| `BenchRetryDelayCalc` | `22.1 ns` | **`19.0 ns`** | **1.16x** | `0 B` | `0` |
-| `BenchTokenBucketAllow` | `25.2 ns` | **`24.9 ns`** | `1.01x` | `0 B` | `0` |
-| `BenchKeyedLimiterAllow` | `-` | **`200.4 ns`** | `-` | `0 B` | `0` |
+| `BenchCircuitBreakerAllow` | `107.0 ns` | `30.6 ns` | **`15.0 ns`** | `0 B` | `0` |
+| `BenchTokenBucketAllow` | `25.2 ns` | `24.9 ns` | **`26.1 ns`** | `0 B` | `0` |
+| `BenchRetryDelayCalc` | `22.1 ns` | `19.0 ns` | **`23.0 ns`** | `0 B` | `0` |
+| `BenchSlidingWindowAllow` | `45.0 ns` | `35.3 ns` | **`49.4 ns`** | `0 B` | `0` |
+| `BenchKeyedLimiterAllow` | `-` | `200.4 ns` | **`80.5 ns`** | `0 B` | `0` |
 
 Notes (honest bottleneck analysis, no benchmark-specific shortcuts):
 
 - All five benchmarks rotate multiple pre-built instances/samples and consume results through `b.Keep` plus a cumulative sink; no input-specific shortcut, hidden cache, or disabled validation exists.
 - `BenchTokenBucketAllow`, `BenchSlidingWindowAllow`, `BenchCircuitBreakerAllow`, `BenchRetryDelayCalc`, and `BenchKeyedLimiterAllow` are all **`0 B / 0 allocs`** per operation.
-- `CircuitBreaker` and `KeyedLimiter` use an adaptive `core.atomic.Bool` spin+yield lock (`32` spins via `core.arch.SpinHint()` before `std.runtime.Yield()`), eliminating `Channel[Bool]` send/recv overhead on uncontended hot paths while staying fast under `--race` contention.
+- `CircuitBreaker` uses a lock-free `atomic.I64` fast-path for `Closed` reads/allows/clean successes and an adaptive `core.atomic.Bool` spin+yield lock (`32` spins via `core.arch.SpinHint()` before `std.runtime.Yield()`) for contended state transitions.
+- `KeyedLimiter` updates entries in-place via single-lookup boxed `^KeyEntry` pointers behind `ResLock`, cutting per-op latency from `200.4 ns` to `80.5 ns` (`0 B / 0 allocs`).
 - `SlidingWindow` avoids 64-bit hardware divisions in `WeightedPrev` (when `(prev | remaining) <= 0x7FFFFFFF`) and single-window boundary advances, and `RetryPolicy.ComputeBaseDelayMs` computes exponential backoff via O(1) shift bounds instead of a loop.
 
 ## Verification
 
 - **Layer 1 (functional & golden)**: fixed/linear/exponential golden delays (including `attempt = 1000` overflow safety and `I64_MAX` saturation), FullJitter determinism/range, `ShouldRetry`/`NextDelayMsWithin` budget edges; full circuit-breaker transition graph (`Closed` failure streak/reset, `Open` exact deadline, `HalfOpen` probe cap/success threshold/immediate reopen, stale outcomes, rollback, `Reset`, monotonic no-arg & `time.Instant` convenience, direct core); token-bucket burst/refill/fractional `F64`/exact `WaitMsAt`; dual-window sliding-window golden boundary & `UsedAt`; keyed limiter per-key isolation, idle expiry (`2 * windowMs`), `PruneAt`, `Clear`; bulkhead acquire/release/timeout/extra-release cap.
 - **Layer 2 (adversarial)**: invalid-config matrix across every type (including `NaN` / `+Inf` / `-Inf` for `TokenBucket` `ratePerSec`, `burst`, `cost`), `cost > burst` (`.LimitExceeded`), clock rollback clamped without panic or over-issue across bucket/window/breaker/keyed, extreme `I64_MIN`/`I64_MAX` timestamp overflow safety, and `maxKeys + 1000` forged unique keys staying bounded with exact eviction/expiration accounting.
-- **Layer 3 (stress + `--race`)**: 20,000 mixed-cost token-bucket operations checked against a quota conservation bound; 5,000-step dual-window differential against a reference formula; 10,000 retry delay samples; 6 coroutines x 500 iterations sharing one `CircuitBreaker` + `KeyedLimiter` + `Bulkhead` under `lin test --no-cache --race -v .`, asserting exact quota conservation (`2 x 1000 = 2000`), zero races, all permits released, and bounded keys.
-- **Layer 4**: four `@Bench` cases in `src/resilience_bench_test.lin` with `b.Keep` and cumulative sink consumption.
+- **Layer 3 (fault-injection, stress + `--race`)**: 26 unit/adversarial/fault/race tests (`src/resilience_s_fault_test.lin`, `src/resilience_stress_test.lin`, etc.) verified under `lin test --no-cache`, `--opt speed`, and `--race` on `Lin 0.22.0`, covering 12-worker thundering-herd bulkhead saturation & fairness with zero permit leaks, 8-worker full circuit-breaker trip -> open reject -> half-open failure re-trip -> recovery cycles, adversarial 2,000-key concurrent floods with bounded eviction/expiration, and retry timeout-budget cancellation & non-retryable fast-abort.
+- **S-Tier Sustained Stress & Fault-Injection (`62.0 s`, `aarch64-macos`)**: standalone 8-worker concurrent harness (`--opt speed`) hammered all primitives together across 13 periodic fault-injection waves (`62.001 s` real wall-clock, `13,412,659` composite ops, `216,329 ops/s`, `p50=2.05 us / p95=9.05 us / p99=198 us`, `20.28 MiB` peak RSS, `13` breaker trips & full recovery to `Closed`, `163,942` bulkhead rejections with `0` permit leaks, `345,197` keyed evictions bounded at `maxKeys=64`, `0` unexpected errors/panics). Note: a 24-hour `x86_64-linux` soak was not run on macOS.
+- **Layer 4**: five `@Bench` cases in `src/resilience_bench_test.lin` with `b.Keep` and cumulative sink consumption.
 
 ## Known Limitations
 
